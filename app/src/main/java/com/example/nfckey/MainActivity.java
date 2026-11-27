@@ -11,6 +11,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 public class MainActivity extends Activity {
+    static { System.loadLibrary("nfcnative"); }
+    private native String nativeParseNdefAndUid(byte[] uid, byte[] ndefRaw);
     private NfcAdapter nfcAdapter;
     private PendingIntent pendingIntent;
     private IntentFilter[] intentFilters;
