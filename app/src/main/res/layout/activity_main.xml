@@ -1,30 +1,44 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent" android:layout_height="match_parent" android:padding="14dp">
+    android:layout_width="match_parent" android:layout_height="match_parent" android:padding="12dp">
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
-        <TextView android:id="@+id/tvStatus" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Готов за NFC инструменти" android:textSize="16sp" android:textStyle="bold" />
-        <TextView android:id="@+id/tvUid" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="UID / ATQA / SAK: -" android:textIsSelectable="true" android:paddingTop="6dp" />
-        <TextView android:id="@+id/tvTagInfo" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Детайли / NDEF / Сектори: -" android:textIsSelectable="true" android:paddingTop="4dp" />
+        <TextView android:id="@+id/tvStatus" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="NFC Key Tool - Готов" android:textSize="16sp" android:textStyle="bold" />
+        <TextView android:id="@+id/tvUid" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="UID / Tech: -" android:textIsSelectable="true" android:paddingTop="4dp" />
 
-        <EditText android:id="@+id/etPayload" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Текст, URL, HEX или APDU (напр. 00A40400...)" android:minLines="2" android:layout_marginTop="8dp" />
-        <EditText android:id="@+id/etKeyHex" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Mifare Key HEX (6 байта, по подразбиране FFFFFFFFFFFF)" android:text="FFFFFFFFFFFF" android:singleLine="true" android:layout_marginTop="6dp" />
+        <EditText android:id="@+id/etKeys" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="FFFFFFFFFFFF,A0A1A2A3A4A5,D3F7D3F7D3F7,000000000000,B0B1B2B3B4B5,4D3A99C351DD,1A2B3C4D5E6F,AAABCDEF1234,714C5C886E4E,587900000112,010203040506,1234567890AB,ABCDEF012345,2A2C13CC242A,E56A3A54167A,FC00018778F7"
+            android:hint="Общи ключове HEX (разделени със запетая)" android:singleLine="true" android:layout_marginTop="6dp" />
 
-        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:paddingTop="8dp">
-            <Button android:id="@+id/btnWriteText" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Текст" />
-            <Button android:id="@+id/btnWriteUrl" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="URL" />
-            <Button android:id="@+id/btnWipeNdef" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Изчисти NDEF" />
+        <EditText android:id="@+id/etSectorKeys" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:hint="Ключове по сектор (напр. 0:A0A1A2A3A4A5,1:D3F7D3F7D3F7)" android:singleLine="true" android:layout_marginTop="4dp" />
+
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:paddingTop="4dp">
+            <EditText android:id="@+id/etBlockIdx" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:hint="Блок/Стр" android:inputType="number" />
+            <EditText android:id="@+id/etBlockHex" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="2" android:hint="HEX данни за блок/страница" />
         </LinearLayout>
+
+        <EditText android:id="@+id/etEditor" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:hint="Редактор за текст / URL / HEX / APDU / дъмп" android:minLines="3" android:layout_marginTop="4dp" />
 
         <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:paddingTop="6dp">
-            <Button android:id="@+id/btnDumpUl" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Ultralight Dump" />
-            <Button android:id="@+id/btnDumpMf" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Mifare Dump" />
-            <Button android:id="@+id/btnSendApdu" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="APDU / Tech" />
+            <Button android:id="@+id/btnScan" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Сканирай" />
+            <Button android:id="@+id/btnClone" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Клонирай" />
+            <Button android:id="@+id/btnWriteBlock" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Запис блок" />
         </LinearLayout>
 
-        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:paddingTop="6dp">
-            <Button android:id="@+id/btnCopyUid" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Копирай UID" />
-            <Button android:id="@+id/btnCopyData" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Копирай лог" />
-            <Button android:id="@+id/btnClear" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Нулирай" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:paddingTop="4dp">
+            <Button android:id="@+id/btnWriteText" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="NDEF Текст" />
+            <Button android:id="@+id/btnWriteUrl" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="NDEF URL" />
+            <Button android:id="@+id/btnWipe" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Изчисти" />
         </LinearLayout>
+
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:paddingTop="4dp">
+            <Button android:id="@+id/btnApdu" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Raw/APDU" />
+            <Button android:id="@+id/btnCopy" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Копирай" />
+            <Button android:id="@+id/btnClearUi" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Нулирай" />
+        </LinearLayout>
+
+        <TextView android:id="@+id/tvOutput" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="Резултат / Сектори / Логове: -" android:textIsSelectable="true" android:paddingTop="8dp" />
     </LinearLayout>
 </ScrollView>

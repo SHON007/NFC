@@ -8,18 +8,18 @@ import android.os.Bundle;
 import android.widget.*;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
+import java.util.*;
 
 public class MainActivity extends Activity {
-    static { System.loadLibrary("nfcnative"); }
-    private native String nativeParseNdefAndUid(byte[] uid, byte[] ndefRaw);
     private NfcAdapter nfcAdapter;
     private PendingIntent pendingIntent;
     private IntentFilter[] intentFilters;
     private String[][] techLists;
-    private TextView tvStatus, tvUid, tvTagInfo;
-    private EditText etPayload, etKeyHex;
-    private String mode = "READ", lastUid = "", lastLog = "";
+    private TextView tvStatus, tvUid, tvOutput;
+    private EditText etKeys, etSectorKeys, etBlockIdx, etBlockHex, etEditor;
+    private String actionMode = "SCAN", lastUid = "", lastLog = "";
+    private NdefMessage clonedNdef = null;
+    private final Map<Integer, byte[]> clonedMfBlocks = new LinkedHashMap<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -27,9 +27,12 @@ public class MainActivity extends Activity {
         setContentView(R.layout.activity_main);
         tvStatus = findViewById(R.id.tvStatus);
         tvUid = findViewById(R.id.tvUid);
-        tvTagInfo = findViewById(R.id.tvTagInfo);
-        etPayload = findViewById(R.id.etPayload);
-        etKeyHex = findViewById(R.id.etKeyHex);
+        tvOutput = findViewById(R.id.tvOutput);
+        etKeys = findViewById(R.id.etKeys);
+        etSectorKeys = findViewById(R.id.etSectorKeys);
+        etBlockIdx = findViewById(R.id.etBlockIdx);
+        etBlockHex = findViewById(R.id.etBlockHex);
+        etEditor = findViewById(R.id.etEditor);
         nfcAdapter = NfcAdapter.getDefaultAdapter(this);
 
         Intent i = new Intent(this, getClass()).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -46,184 +49,292 @@ public class MainActivity extends Activity {
             new String[]{NfcA.class.getName()}
         };
 
+        findViewById(R.id.btnScan).setOnClickListener(v -> setMode("SCAN", "Режим: Сканиране и дъмп"));
+        findViewById(R.id.btnClone).setOnClickListener(v -> setMode("CLONE", "Доближи целеви таг за клониране"));
+        findViewById(R.id.btnWriteBlock).setOnClickListener(v -> setMode("WRITE_BLOCK", "Доближи таг за запис на блок/страница"));
         findViewById(R.id.btnWriteText).setOnClickListener(v -> setMode("WRITE_TEXT", "Доближи таг за запис на NDEF текст"));
         findViewById(R.id.btnWriteUrl).setOnClickListener(v -> setMode("WRITE_URL", "Доближи таг за запис на NDEF URL"));
-        findViewById(R.id.btnWipeNdef).setOnClickListener(v -> setMode("WIPE_NDEF", "Доближи таг за изчистване на NDEF"));
-        findViewById(R.id.btnDumpUl).setOnClickListener(v -> setMode("DUMP_UL", "Доближи Mifare Ultralight / NTAG таг"));
-        findViewById(R.id.btnDumpMf).setOnClickListener(v -> setMode("DUMP_MF", "Доближи Mifare Classic таг"));
-        findViewById(R.id.btnSendApdu).setOnClickListener(v -> setMode("APDU", "Доближи IsoDep/NFC таг за изпращане на HEX/APDU"));
-        findViewById(R.id.btnCopyUid).setOnClickListener(v -> copy("UID", lastUid));
-        findViewById(R.id.btnCopyData).setOnClickListener(v -> copy("NFC_LOG", lastLog));
-        findViewById(R.id.btnClear).setOnClickListener(v -> {
-            mode = "READ"; lastUid = ""; lastLog = "";
-            tvUid.setText("UID / ATQA / SAK: -");
-            tvTagInfo.setText("Детайли / NDEF / Сектори: -");
-            tvStatus.setText("Готов за четене");
+        findViewById(R.id.btnWipe).setOnClickListener(v -> setMode("WIPE", "Доближи таг за изчистване на NDEF"));
+        findViewById(R.id.btnApdu).setOnClickListener(v -> setMode("APDU", "Доближи таг за изпращане на HEX/APDU"));
+        findViewById(R.id.btnCopy).setOnClickListener(v -> copy("NFC_DATA", lastLog.isEmpty() ? etEditor.getText().toString() : lastLog));
+        findViewById(R.id.btnClearUi).setOnClickListener(v -> {
+            actionMode = "SCAN"; lastUid = ""; lastLog = "";
+            tvUid.setText("UID / Tech: -");
+            tvOutput.setText("Резултат / Сектори / Логове: -");
+            tvStatus.setText("Готов");
         });
 
         if (getIntent() != null && getIntent().getParcelableExtra(NfcAdapter.EXTRA_TAG) != null) handleTag(getIntent());
     }
 
     private void setMode(String m, String msg) {
-        mode = m;
+        actionMode = m;
         tvStatus.setText(msg);
         toast(msg);
     }
 
     @Override protected void onResume() { super.onResume(); if (nfcAdapter != null) nfcAdapter.enableForegroundDispatch(this, pendingIntent, intentFilters, techLists); }
     @Override protected void onPause() { super.onPause(); if (nfcAdapter != null) nfcAdapter.disableForegroundDispatch(this); }
-    @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); handleTag(intent); }
+    @Override protected void onNewIntent(Intent intent) { super.onIntent(intent); setIntent(intent); handleTag(intent); }
 
     private void handleTag(Intent intent) {
         Tag tag = intent.getParcelableExtra(NfcAdapter.EXTRA_TAG);
         if (tag == null) return;
         lastUid = toHex(tag.getId(), ":");
-        StringBuilder head = new StringBuilder("UID: ").append(lastUid);
-        NfcA nfca = NfcA.get(tag);
-        if (nfca != null) {
-            head.append(" | ATQA: ").append(toHex(nfca.getAtqa(), "")).append(" | SAK: 0x").append(String.format("%02X", nfca.getSak()));
-        }
-        tvUid.setText(head.toString());
+        tvUid.setText("UID: " + lastUid + " | Tech: " + Arrays.toString(tag.getTechList()));
 
-        String val = etPayload.getText().toString().trim();
-        String curMode = mode;
-        mode = "READ";
+        String cur = actionMode;
+        actionMode = "SCAN";
+        String input = etEditor.getText().toString().trim();
 
-        if ("WRITE_TEXT".equals(curMode) && !val.isEmpty()) {
-            writeNdef(tag, new NdefMessage(new NdefRecord[]{NdefRecord.createTextRecord("bg", val)}));
+        if ("WRITE_BLOCK".equals(cur)) { writeBlockOrPage(tag); return; }
+        if ("CLONE".equals(cur)) { cloneToTag(tag); return; }
+        if ("WRITE_TEXT".equals(cur) && !input.isEmpty()) {
+            writeNdef(tag, new NdefMessage(new NdefRecord[]{NdefRecord.createTextRecord("bg", input)}));
             return;
         }
-        if ("WRITE_URL".equals(curMode) && !val.isEmpty()) {
-            if (!val.startsWith("http://") && !val.startsWith("https://")) val = "https://" + val;
-            writeNdef(tag, new NdefMessage(new NdefRecord[]{NdefRecord.createUri(val)}));
+        if ("WRITE_URL".equals(cur) && !input.isEmpty()) {
+            String u = input.startsWith("http://") || input.startsWith("https://") ? input : "https://" + input;
+            writeNdef(tag, new NdefMessage(new NdefRecord[]{NdefRecord.createUri(u)}));
             return;
         }
-        if ("WIPE_NDEF".equals(curMode)) {
+        if ("WIPE".equals(cur)) {
             writeNdef(tag, new NdefMessage(new NdefRecord[]{new NdefRecord(NdefRecord.TNF_EMPTY, new byte[0], new byte[0], new byte[0])}));
             return;
         }
-        if ("DUMP_UL".equals(curMode)) {
-            dumpUltralight(tag);
+        if ("APDU".equals(cur) && !input.isEmpty()) {
+            sendRawCommand(tag, input);
             return;
         }
-        if ("DUMP_MF".equals(curMode)) {
-            dumpMifareClassic(tag);
-            return;
-        }
-        if ("APDU".equals(curMode) && !val.isEmpty()) {
-            sendRawOrApdu(tag, val);
-            return;
-        }
-        fullInspect(tag);
+        scanAndDump(tag);
     }
 
-    private void fullInspect(Tag tag) {
-        StringBuilder out = new StringBuilder("Tech: ").append(Arrays.toString(tag.getTechList())).append("\n");
+    private byte[] authSector(MifareClassic mf, int sector, List<byte[]> fallbackKeys, Map<Integer, List<byte[]>> sectorMap) {
+        List<byte[]> candidates = new ArrayList<>();
+        if (sectorMap.containsKey(sector)) {
+            candidates.addAll(sectorMap.get(sector));
+        }
+        candidates.addAll(fallbackKeys);
+        for (byte[] k : candidates) {
+            if (k != null && k.length == 6) {
+                if (mf.authenticateSectorWithKeyA(sector, k) || mf.authenticateSectorWithKeyB(sector, k)) {
+                    return k;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void scanAndDump(Tag tag) {
+        StringBuilder sb = new StringBuilder();
+        clonedMfBlocks.clear();
+        clonedNdef = null;
+
         Ndef ndef = Ndef.get(tag);
         if (ndef != null) {
             try {
                 ndef.connect();
-                out.append("NDEF Type: ").append(ndef.getType()).append(", Writable: ").append(ndef.isWritable()).append(", Size: ").append(ndef.getMaxSize()).append("B\n");
                 NdefMessage msg = ndef.getCachedNdefMessage();
                 if (msg == null) msg = ndef.getNdefMessage();
+                clonedNdef = msg;
+                sb.append("NDEF (writable=").append(ndef.isWritable()).append(", max=").append(ndef.getMaxSize()).append("B)\n");
                 if (msg != null) {
-                    NdefRecord[] recs = msg.getRecords();
-                    for (int i = 0; i < recs.length; i++) {
-                        out.append("#").append(i).append(" TNF=").append(recs[i].getTnf()).append(": ").append(decodeRecord(recs[i])).append("\n");
+                    StringBuilder decoded = new StringBuilder();
+                    for (NdefRecord r : msg.getRecords()) {
+                        String d = decodeRecord(r);
+                        sb.append(" - ").append(d).append("\n");
+                        decoded.append(d).append("\n");
                     }
+                    etEditor.setText(decoded.toString().trim());
                 }
             } catch (Exception e) {
-                out.append("NDEF err: ").append(e.getMessage()).append("\n");
+                sb.append("NDEF грешка: ").append(e.getMessage()).append("\n");
             } finally {
                 try { ndef.close(); } catch (IOException ignored) {}
             }
         }
-        lastLog = out.toString().trim();
-        tvTagInfo.setText(lastLog);
-        tvStatus.setText("Прочетено (" + lastUid + ")");
-    }
 
-    private void dumpUltralight(Tag tag) {
-        MifareUltralight ul = MifareUltralight.get(tag);
-        if (ul == null) { tvStatus.setText("Не е MifareUltralight/NTAG"); return; }
-        StringBuilder sb = new StringBuilder("UL/NTAG Pages:\n");
-        try {
-            ul.connect();
-            for (int p = 0; p < 45; p += 4) {
-                byte[] data = ul.readPages(p);
-                for (int k = 0; k < 4 && (p + k) < 45; k++) {
-                    byte[] pg = Arrays.copyOfRange(data, k * 4, k * 4 + 4);
-                    sb.append(String.format("P%02d: %s\n", p + k, toHex(pg, " ")));
-                }
-            }
-            lastLog = sb.toString().trim();
-            tvTagInfo.setText(lastLog);
-            tvStatus.setText("Ultralight dump готов");
-        } catch (Exception e) {
-            tvStatus.setText("UL грешка: " + e.getMessage());
-        } finally {
-            try { ul.close(); } catch (IOException ignored) {}
-        }
-    }
-
-    private void dumpMifareClassic(Tag tag) {
         MifareClassic mf = MifareClassic.get(tag);
-        if (mf == null) { tvStatus.setText("Не е MifareClassic"); return; }
-        byte[] key = hexToBytes(etKeyHex.getText().toString().trim());
-        if (key.length != 6) key = MifareClassic.KEY_DEFAULT;
-        StringBuilder sb = new StringBuilder("Mifare Classic (").append(mf.getSectorCount()).append(" сектора):\n");
-        try {
-            mf.connect();
-            for (int s = 0; s < mf.getSectorCount(); s++) {
-                boolean auth = mf.authenticateSectorWithKeyA(s, key) || mf.authenticateSectorWithKeyB(s, key);
-                if (!auth) {
-                    sb.append("S").append(s).append(": AUTH FAIL\n");
-                    continue;
+        if (mf != null) {
+            List<byte[]> keys = parseKeys(etKeys.getText().toString());
+            Map<Integer, List<byte[]>> sectorMap = parseSectorKeys(etSectorKeys.getText().toString());
+            try {
+                mf.connect();
+                int okSectors = 0;
+                for (int s = 0; s < mf.getSectorCount(); s++) {
+                    byte[] usedKey = authSector(mf, s, keys, sectorMap);
+                    if (usedKey == null) {
+                        sb.append("Сектор ").append(s).append(": няма достъп\n");
+                        continue;
+                    }
+                    okSectors++;
+                    sb.append("Сектор ").append(s).append(" [Ключ ").append(toHex(usedKey, "")).append("]:\n");
+                    int start = mf.sectorToBlock(s);
+                    int cnt = mf.getBlockCountInSector(s);
+                    for (int b = 0; b < cnt; b++) {
+                        int blkIdx = start + b;
+                        byte[] data = mf.readBlock(blkIdx);
+                        if (!(s == 0 && b == 0) && b < cnt - 1) {
+                            clonedMfBlocks.put(blkIdx, data);
+                        }
+                        sb.append(String.format("  B%02d: %s\n", blkIdx, toHex(data, " ")));
+                    }
                 }
-                int firstBlock = mf.sectorToBlock(s);
-                int count = mf.getBlockCountInSector(s);
-                for (int b = 0; b < count; b++) {
-                    byte[] blk = mf.readBlock(firstBlock + b);
-                    sb.append(String.format("S%02dB%d: %s\n", s, b, toHex(blk, " ")));
-                }
+                tvStatus.setText("Прочетени сектори: " + okSectors + "/" + mf.getSectorCount());
+            } catch (Exception e) {
+                sb.append("Mifare грешка: ").append(e.getMessage()).append("\n");
+            } finally {
+                try { mf.close(); } catch (IOException ignored) {}
             }
-            lastLog = sb.toString().trim();
-            tvTagInfo.setText(lastLog);
-            tvStatus.setText("Mifare dump готов");
-        } catch (Exception e) {
-            tvStatus.setText("Mifare грешка: " + e.getMessage());
-        } finally {
-            try { mf.close(); } catch (IOException ignored) {}
+        } else {
+            tvStatus.setText("Сканирано: " + lastUid);
         }
+
+        MifareUltralight ul = MifareUltralight.get(tag);
+        if (ul != null) {
+            try {
+                ul.connect();
+                sb.append("Ultralight/NTAG страници:\n");
+                for (int p = 0; p < 45; p += 4) {
+                    byte[] raw = ul.readPages(p);
+                    for (int k = 0; k < 4 && (p + k) < 45; k++) {
+                        byte[] pg = Arrays.copyOfRange(raw, k * 4, k * 4 + 4);
+                        sb.append(String.format("  P%02d: %s\n", p + k, toHex(pg, " ")));
+                    }
+                }
+            } catch (Exception e) {
+                sb.append("UL грешка: ").append(e.getMessage()).append("\n");
+            } finally {
+                try { ul.close(); } catch (IOException ignored) {}
+            }
+        }
+
+        lastLog = sb.toString().trim();
+        tvOutput.setText(lastLog.isEmpty() ? "Няма прочетени данни" : lastLog);
     }
 
-    private void sendRawOrApdu(Tag tag, String hexInput) {
-        byte[] cmd = hexToBytes(hexInput);
+    private void writeBlockOrPage(Tag tag) {
+        int idx;
+        try { idx = Integer.parseInt(etBlockIdx.getText().toString().trim()); }
+        catch (Exception e) { tvStatus.setText("Въведи номер на блок/страница"); return; }
+        byte[] data = hexToBytes(etBlockHex.getText().toString().trim());
+
+        MifareClassic mf = MifareClassic.get(tag);
+        if (mf != null) {
+            if (data.length != 16) { tvStatus.setText("Mifare блок изисква точно 16 байта HEX"); return; }
+            List<byte[]> keys = parseKeys(etKeys.getText().toString());
+            Map<Integer, List<byte[]>> sectorMap = parseSectorKeys(etSectorKeys.getText().toString());
+            try {
+                mf.connect();
+                int sec = mf.blockToSector(idx);
+                if (authSector(mf, sec, keys, sectorMap) == null) {
+                    tvStatus.setText("Няма ключ за сектор " + sec);
+                    return;
+                }
+                mf.writeBlock(idx, data);
+                tvStatus.setText("Записан Mifare блок " + idx);
+            } catch (Exception e) {
+                tvStatus.setText("Грешка запис блок: " + e.getMessage());
+            } finally {
+                try { mf.close(); } catch (IOException ignored) {}
+            }
+            return;
+        }
+
+        MifareUltralight ul = MifareUltralight.get(tag);
+        if (ul != null) {
+            if (data.length != 4) { tvStatus.setText("Ultralight страница изисква точно 4 байта HEX"); return; }
+            try {
+                ul.connect();
+                ul.writePage(idx, data);
+                tvStatus.setText("Записана UL страница " + idx);
+            } catch (Exception e) {
+                tvStatus.setText("Грешка UL запис: " + e.getMessage());
+            } finally {
+                try { ul.close(); } catch (IOException ignored) {}
+            }
+            return;
+        }
+        tvStatus.setText("Тагът не поддържа директно писане на блок/страница");
+    }
+
+    private void cloneToTag(Tag target) {
+        if (clonedNdef != null) {
+            writeNdef(target, clonedNdef);
+        }
+        MifareClassic mf = MifareClassic.get(target);
+        if (mf != null && !clonedMfBlocks.isEmpty()) {
+            List<byte[]> keys = parseKeys(etKeys.getText().toString());
+            Map<Integer, List<byte[]>> sectorMap = parseSectorKeys(etSectorKeys.getText().toString());
+            int written = 0;
+            try {
+                mf.connect();
+                for (Map.Entry<Integer, byte[]> entry : clonedMfBlocks.entrySet()) {
+                    int blk = entry.getKey();
+                    int sec = mf.blockToSector(blk);
+                    if (authSector(mf, sec, keys, sectorMap) != null) {
+                        mf.writeBlock(blk, entry.getValue());
+                        written++;
+                    }
+                }
+                tvStatus.setText("Клонирани блокове: " + written + "/" + clonedMfBlocks.size());
+            } catch (Exception e) {
+                tvStatus.setText("Грешка при клониране: " + e.getMessage());
+            } finally {
+                try { mf.close(); } catch (IOException ignored) {}
+            }
+            return;
+        }
+        if (clonedNdef == null) tvStatus.setText("Първо сканирай изходен таг");
+    }
+
+    private void sendRawCommand(Tag tag, String hexCmd) {
+        byte[] cmd = hexToBytes(hexCmd);
         if (cmd.length == 0) { tvStatus.setText("Невалиден HEX"); return; }
         try {
             IsoDep iso = IsoDep.get(tag);
             if (iso != null) {
                 iso.connect();
-                byte[] resp = iso.transceive(cmd);
+                byte[] res = iso.transceive(cmd);
                 iso.close();
-                lastLog = "APDU Resp: " + toHex(resp, " ");
-                tvTagInfo.setText(lastLog);
+                lastLog = "IsoDep Resp: " + toHex(res, " ");
+                tvOutput.setText(lastLog);
                 tvStatus.setText("APDU изпратено");
                 return;
             }
             NfcA nfca = NfcA.get(tag);
             if (nfca != null) {
                 nfca.connect();
-                byte[] resp = nfca.transceive(cmd);
+                byte[] res = nfca.transceive(cmd);
                 nfca.close();
-                lastLog = "NfcA Resp: " + toHex(resp, " ");
-                tvTagInfo.setText(lastLog);
+                lastLog = "NfcA Resp: " + toHex(res, " ");
+                tvOutput.setText(lastLog);
                 tvStatus.setText("NfcA команда изпратена");
                 return;
             }
-            tvStatus.setText("Няма IsoDep / NfcA");
+            tvStatus.setText("Няма IsoDep / NfcA интерфейс");
         } catch (Exception e) {
-            tvStatus.setText("Команда грешка: " + e.getMessage());
+            tvStatus.setText("Грешка команда: " + e.getMessage());
+        }
+    }
+
+    private void writeNdef(Tag tag, NdefMessage msg) {
+        try {
+            Ndef ndef = Ndef.get(tag);
+            if (ndef != null) {
+                ndef.connect();
+                if (!ndef.isWritable()) { tvStatus.setText("Тагът е само за четене"); ndef.close(); return; }
+                ndef.writeNdefMessage(msg); ndef.close();
+                tvStatus.setText("NDEF записано успешно"); return;
+            }
+            NdefFormatable fmt = NdefFormatable.get(tag);
+            if (fmt != null) {
+                fmt.connect(); fmt.format(msg); fmt.close();
+                tvStatus.setText("Форматирано и записано NDEF"); return;
+            }
+            tvStatus.setText("Тагът не поддържа NDEF");
+        } catch (IOException | FormatException e) {
+            tvStatus.setText("Грешка NDEF запис: " + e.getMessage());
         }
     }
 
@@ -240,31 +351,37 @@ public class MainActivity extends Activity {
         return new String(p, StandardCharsets.UTF_8) + " [" + toHex(p, " ") + "]";
     }
 
-    private void writeNdef(Tag tag, NdefMessage msg) {
-        try {
-            Ndef ndef = Ndef.get(tag);
-            if (ndef != null) {
-                ndef.connect();
-                if (!ndef.isWritable()) { tvStatus.setText("Тагът е само за четене"); ndef.close(); return; }
-                if (ndef.getMaxSize() < msg.toByteArray().length) { tvStatus.setText("Малка NDEF памет"); ndef.close(); return; }
-                ndef.writeNdefMessage(msg); ndef.close();
-                tvStatus.setText("NDEF записано успешно!"); return;
-            }
-            NdefFormatable fmt = NdefFormatable.get(tag);
-            if (fmt != null) {
-                fmt.connect(); fmt.format(msg); fmt.close();
-                tvStatus.setText("Форматирано и записано!"); return;
-            }
-            tvStatus.setText("Тагът не поддържа NDEF");
-        } catch (IOException | FormatException e) {
-            tvStatus.setText("Грешка запис: " + e.getMessage());
+    private Map<Integer, List<byte[]>> parseSectorKeys(String spec) {
+        Map<Integer, List<byte[]>> map = new HashMap<>();
+        if (spec == null || spec.trim().isEmpty()) return map;
+        for (String entry : spec.split(",")) {
+            String[] pair = entry.trim().split(":");
+            if (pair.length != 2) continue;
+            try {
+                int sec = Integer.parseInt(pair[0].trim());
+                byte[] k = hexToBytes(pair[1].trim());
+                if (k.length == 6) {
+                    map.computeIfAbsent(sec, x -> new ArrayList<>()).add(k);
+                }
+            } catch (Exception ignored) {}
         }
+        return map;
+    }
+
+    private List<byte[]> parseKeys(String csv) {
+        List<byte[]> list = new ArrayList<>();
+        for (String part : csv.split(",")) {
+            byte[] b = hexToBytes(part.trim());
+            if (b.length == 6) list.add(b);
+        }
+        if (list.isEmpty()) list.add(MifareClassic.KEY_DEFAULT);
+        return list;
     }
 
     private void copy(String label, String txt) {
         if (txt == null || txt.isEmpty()) { toast("Няма данни"); return; }
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm != null) { cm.setPrimaryClip(ClipData.newPlainText(label, txt)); toast("Копирано: " + label); }
+        if (cm != null) { cm.setPrimaryClip(ClipData.newPlainText(label, txt)); toast("Копирано"); }
     }
 
     private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
