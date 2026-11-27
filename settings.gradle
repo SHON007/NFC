@@ -1,0 +1,2 @@
+rootProject.name = "NfcKeyApp"
+include ':app'
