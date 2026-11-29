@@ -1,52 +1,72 @@
 package com.example.nfckey;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.PendingIntent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
+import android.graphics.Color;
+import android.net.Uri;
 import android.nfc.NfcAdapter;
 import android.nfc.Tag;
 import android.nfc.tech.MifareClassic;
 import android.nfc.tech.NfcA;
 import android.os.Bundle;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 public class MainActivity extends Activity {
-    private NfcAdapter nfcAdapter;
-    private TextView output;
 
-    private static final byte[][] KNOWN_KEYS = {
-        hex("FFFFFFFFFFFF"),
-        hex("A0A1A2A3A4A5"),
-        hex("D3F7D3F7D3F7"),
-        hex("000000000000"),
-        hex("B0B1B2B3B4B5"),
-        hex("4D3A99C351DD"),
-        hex("1A982C7E459A"),
-        hex("AABBCCDDEEFF"),
-        hex("714C5C886E97"),
-        hex("587EE5F9350F"),
-        hex("A22AE129C013"),
-        hex("5C8FF9990DA2"),
-        hex("89ECA97F8C2B"),
-        hex("DD0577A6AB74"),
-        hex("8FD0A4F256E9"),
-    };
+    private static final int REQUEST_EXPORT_DUMP = 1001;
+    private static final int REQUEST_IMPORT_DUMP = 1002;
+
+    private NfcAdapter nfcAdapter;
+    private LinearLayout rootLayout;
+
+    private Tag currentTag;
+    private String cardInfoText = "";
+    private List<SectorInfo> sectorInfos = new ArrayList<>();
+    private JSONObject importedDump = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        output = new TextView(this);
-        output.setTextIsSelectable(true);
+        KeyDictionary.load(this);
+
         ScrollView scroll = new ScrollView(this);
-        scroll.addView(output);
+        rootLayout = new LinearLayout(this);
+        rootLayout.setOrientation(LinearLayout.VERTICAL);
+        rootLayout.setPadding(24, 24, 24, 24);
+        scroll.addView(rootLayout);
         setContentView(scroll);
+
         nfcAdapter = NfcAdapter.getDefaultAdapter(this);
         if (nfcAdapter == null) {
-            output.setText("Това устройство няма NFC.");
+            showMessage("Това устройство няма NFC.");
         } else {
-            output.setText("Долепи NFC карта до телефона...");
+            showMessage("Долепи NFC карта до телефона...\n\nРечник: "
+                + KeyDictionary.standardKeyCount() + " стандартни ключа.");
         }
     }
 
@@ -74,18 +94,17 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         Tag tag = intent.getParcelableExtra(NfcAdapter.EXTRA_TAG);
-        if (tag != null) readTag(tag);
+        if (tag != null) processTag(tag);
     }
 
-    private void readTag(Tag tag) {
-        StringBuilder sb = new StringBuilder();
-        sb.append(describeTag(tag));
-        sb.append("\n");
+    private void processTag(Tag tag) {
+        currentTag = tag;
+        cardInfoText = describeTag(tag);
+        sectorInfos = new ArrayList<>();
 
         MifareClassic mifare = MifareClassic.get(tag);
         if (mifare == null) {
-            sb.append("Не е MIFARE Classic (виж технологиите по-горе).");
-            output.setText(sb.toString());
+            rebuildUI("Не е MIFARE Classic (виж технологиите по-горе).");
             return;
         }
 
@@ -93,30 +112,56 @@ public class MainActivity extends Activity {
             mifare.connect();
             int sectorCount = mifare.getSectorCount();
             for (int sector = 0; sector < sectorCount; sector++) {
-                KeyResult result = findWorkingKey(mifare, sector);
-                if (result == null) {
-                    sb.append("Сектор ").append(sector)
-                      .append(": няма достъп (нито един от ").append(KNOWN_KEYS.length)
-                      .append(" познати ключа не съвпадна)\n");
-                    continue;
+                SectorInfo info = new SectorInfo(sector);
+                KeyAttempt attempt = tryAllKeys(mifare, sector);
+                if (attempt != null) {
+                    info.unlocked = true;
+                    info.key = attempt.key;
+                    info.keyType = attempt.keyType;
+                    info.blocks = readSectorBlocks(mifare, sector);
                 }
-                sb.append("Сектор ").append(sector)
-                  .append(" [отключен с ").append(result.keyType)
-                  .append(" = ").append(bytesToHex(result.key)).append("]\n");
-
-                int firstBlock = mifare.sectorToBlock(sector);
-                int blockCount = mifare.getBlockCountInSector(sector);
-                for (int b = 0; b < blockCount; b++) {
-                    byte[] data = mifare.readBlock(firstBlock + b);
-                    sb.append("  B").append(b).append(": ")
-                      .append(bytesToHex(data)).append("\n");
-                }
+                sectorInfos.add(info);
             }
             mifare.close();
         } catch (IOException e) {
-            sb.append("Грешка: ").append(e.getMessage());
+            Toast.makeText(this, "Грешка при четене: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
-        output.setText(sb.toString());
+        rebuildUI(null);
+    }
+
+    private byte[][] readSectorBlocks(MifareClassic mifare, int sector) throws IOException {
+        int firstBlock = mifare.sectorToBlock(sector);
+        int blockCount = mifare.getBlockCountInSector(sector);
+        byte[][] blocks = new byte[blockCount][];
+        for (int b = 0; b < blockCount; b++) {
+            blocks[b] = mifare.readBlock(firstBlock + b);
+        }
+        return blocks;
+    }
+
+    private static class KeyAttempt {
+        byte[] key;
+        String keyType;
+        KeyAttempt(byte[] key, String keyType) {
+            this.key = key;
+            this.keyType = keyType;
+        }
+    }
+
+    private KeyAttempt tryAllKeys(MifareClassic mifare, int sector) {
+        for (byte[] key : KeyDictionary.allKeysInOrder()) {
+            try {
+                if (mifare.authenticateSectorWithKeyA(sector, key)) {
+                    return new KeyAttempt(key, "Key A");
+                }
+            } catch (IOException ignored) { }
+            try {
+                if (mifare.authenticateSectorWithKeyB(sector, key)) {
+                    return new KeyAttempt(key, "Key B");
+                }
+            } catch (IOException ignored) { }
+        }
+        return null;
     }
 
     private String describeTag(Tag tag) {
@@ -124,22 +169,19 @@ public class MainActivity extends Activity {
         sb.append("=== Информация за картата ===\n");
 
         byte[] uid = tag.getId();
-        sb.append("UID: ").append(bytesToHex(uid))
+        sb.append("UID: ").append(KeyDictionary.bytesToHex(uid))
           .append(" (").append(uid.length).append(" байта)\n");
 
         sb.append("Технологии: ");
-        String[] techList = tag.getTechList();
-        for (String tech : techList) {
-            String shortName = tech.substring(tech.lastIndexOf('.') + 1);
-            sb.append(shortName).append("  ");
+        for (String tech : tag.getTechList()) {
+            sb.append(tech.substring(tech.lastIndexOf('.') + 1)).append("  ");
         }
         sb.append("\n");
 
         NfcA nfcA = NfcA.get(tag);
         if (nfcA != null) {
-            byte[] atqa = nfcA.getAtqa();
+            sb.append("ATQA: ").append(KeyDictionary.bytesToHex(nfcA.getAtqa())).append("\n");
             short sak = nfcA.getSak();
-            sb.append("ATQA: ").append(bytesToHex(atqa)).append("\n");
             sb.append("SAK: 0x").append(String.format("%02X", sak)).append("\n");
             sb.append("Тип чип (по SAK): ").append(guessChipType(sak)).append("\n");
         }
@@ -151,8 +193,7 @@ public class MainActivity extends Activity {
               .append(mifare.getSectorCount()).append(" сектора, ")
               .append(mifare.getBlockCount()).append(" блока\n");
         }
-
-        sb.append("=============================\n");
+        sb.append("=============================");
         return sb.toString();
     }
 
@@ -163,7 +204,7 @@ public class MainActivity extends Activity {
             case 0x09: return "MIFARE Mini";
             case 0x00: return "MIFARE Ultralight / NTAG";
             case 0x20: return "MIFARE Plus / DESFire (ISO 14443-4)";
-            case 0x28: return "MIFARE Classic 1K (емулация, напр. SmartMX)";
+            case 0x28: return "MIFARE Classic 1K (емулация)";
             case 0x38: return "MIFARE Classic 4K (емулация)";
             default:   return "непознат (SAK 0x" + String.format("%02X", sak) + ")";
         }
@@ -178,61 +219,457 @@ public class MainActivity extends Activity {
         }
     }
 
-    private KeyResult findWorkingKey(MifareClassic mifare, int sector) {
-        for (byte[] key : KNOWN_KEYS) {
-            try {
-                if (mifare.authenticateSectorWithKeyA(sector, key)) {
-                    return new KeyResult(key, "Key A");
-                }
-            } catch (IOException ignored) {
-            }
-            try {
-                if (mifare.authenticateSectorWithKeyB(sector, key)) {
-                    return new KeyResult(key, "Key B");
-                }
-            } catch (IOException ignored) {
-            }
-        }
-        return null;
+    private void showMessage(String text) {
+        rootLayout.removeAllViews();
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextIsSelectable(true);
+        rootLayout.addView(tv);
     }
 
-    private static class KeyResult {
-        final byte[] key;
-        final String keyType;
-        KeyResult(byte[] key, String keyType) {
-            this.key = key;
-            this.keyType = keyType;
+    private void rebuildUI(String overrideMessage) {
+        rootLayout.removeAllViews();
+
+        TextView header = new TextView(this);
+        header.setText(cardInfoText);
+        header.setTextIsSelectable(true);
+        rootLayout.addView(header);
+
+        if (overrideMessage != null) {
+            TextView msg = new TextView(this);
+            msg.setText(overrideMessage);
+            rootLayout.addView(msg);
+            return;
+        }
+
+        addSpacing();
+        addToolButton("Копирай UID", v -> copyUidToClipboard());
+        addToolButton("Въведи ключ ръчно...", v -> showManualKeyDialog(-1));
+        addToolButton("Експортирай dump...", v -> exportDump());
+        addToolButton("Импортирай dump...", v -> importDump());
+        if (importedDump != null) {
+            addToolButton("Сравни с импортиран dump", v -> compareWithImported());
+        }
+
+        addSpacing();
+        TextView sectorsLabel = new TextView(this);
+        sectorsLabel.setText("Сектори:");
+        rootLayout.addView(sectorsLabel);
+
+        for (SectorInfo info : sectorInfos) {
+            Button b = new Button(this);
+            if (info.unlocked) {
+                b.setText("Сектор " + info.sector + "  —  ✓ отключен (" + info.keyType + ")");
+            } else {
+                b.setText("Сектор " + info.sector + "  —  ✗ заключен");
+            }
+            b.setOnClickListener(v -> showSectorDialog(info));
+            rootLayout.addView(b);
         }
     }
 
-    private void writeBlock(Tag tag, int sector, int blockIndex, byte[] newData) {
-        MifareClassic mifare = MifareClassic.get(tag);
+    private void addSpacing() {
+        View spacer = new View(this);
+        spacer.setMinimumHeight(24);
+        rootLayout.addView(spacer);
+    }
+
+    private void addToolButton(String label, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setOnClickListener(listener);
+        rootLayout.addView(b);
+    }
+
+    private void showSectorDialog(SectorInfo info) {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(32, 16, 32, 16);
+
+        TextView content = new TextView(this);
+        content.setTextIsSelectable(true);
+        if (info.unlocked) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("Ключ: ").append(info.keyType).append(" = ")
+              .append(KeyDictionary.bytesToHex(info.key)).append("\n\n");
+            for (int b = 0; b < info.blocks.length; b++) {
+                sb.append("Блок ").append(b).append(": ")
+                  .append(KeyDictionary.bytesToHex(info.blocks[b])).append("\n");
+            }
+            content.setText(sb.toString());
+        } else {
+            content.setText("Секторът е заключен — нито един от " + KeyDictionary.standardKeyCount()
+                + " стандартни ключа (плюс ръчно въведените) не съвпадна.");
+        }
+        layout.addView(content);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+            .setTitle("Сектор " + info.sector)
+            .setView(layout)
+            .setNegativeButton("Затвори", null)
+            .setNeutralButton("Ръчен ключ за този сектор",
+                (dialog, which) -> showManualKeyDialog(info.sector));
+        if (info.unlocked) {
+            builder.setPositiveButton("Запиши блок...",
+                (dialog, which) -> showWriteBlockDialog(info));
+        }
+        builder.show();
+    }
+
+    private void showManualKeyDialog(int presetSector) {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(32, 16, 32, 16);
+
+        TextView sectorLabel = new TextView(this);
+        sectorLabel.setText("Номер на сектор (0.." + (sectorInfos.size() - 1) + "):");
+        layout.addView(sectorLabel);
+
+        EditText sectorInput = new EditText(this);
+        sectorInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        if (presetSector >= 0) sectorInput.setText(String.valueOf(presetSector));
+        layout.addView(sectorInput);
+
+        TextView keyLabel = new TextView(this);
+        keyLabel.setText("Ключ (12 hex символа, напр. FFFFFFFFFFFF):");
+        layout.addView(keyLabel);
+
+        EditText keyInput = new EditText(this);
+        layout.addView(keyInput);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle("Ръчно въвеждане на ключ")
+            .setView(layout)
+            .setNegativeButton("Отказ", null)
+            .setPositiveButton("Пробвай като Key A", null)
+            .setNeutralButton("Пробвай като Key B", null)
+            .create();
+        dialog.show();
+
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v ->
+            attemptManualKey(dialog, sectorInput, keyInput, true));
+        dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v ->
+            attemptManualKey(dialog, sectorInput, keyInput, false));
+    }
+
+    private void attemptManualKey(AlertDialog dialog, EditText sectorInput, EditText keyInput, boolean asKeyA) {
+        String sectorStr = sectorInput.getText().toString().trim();
+        String keyStr = keyInput.getText().toString().trim().toUpperCase();
+
+        int sector;
+        try {
+            sector = Integer.parseInt(sectorStr);
+        } catch (NumberFormatException e) {
+            Toast.makeText(this, "Невалиден номер на сектор", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (sector < 0 || sector >= sectorInfos.size()) {
+            Toast.makeText(this, "Секторът трябва да е между 0 и " + (sectorInfos.size() - 1), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!keyStr.matches("[0-9A-F]{12}")) {
+            Toast.makeText(this, "Ключът трябва да е точно 12 hex символа", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (currentTag == null) {
+            Toast.makeText(this, "Долепи картата отново преди да опиташ ключ", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        byte[] key = KeyDictionary.hexToBytes(keyStr);
+        MifareClassic mifare = MifareClassic.get(currentTag);
+        if (mifare == null) {
+            Toast.makeText(this, "Картата вече не е достъпна — долепи я пак", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
         try {
             mifare.connect();
-            KeyResult result = findWorkingKey(mifare, sector);
-            if (result != null) {
-                int block = mifare.sectorToBlock(sector) + blockIndex;
-                mifare.writeBlock(block, newData);
+            boolean ok = asKeyA
+                ? mifare.authenticateSectorWithKeyA(sector, key)
+                : mifare.authenticateSectorWithKeyB(sector, key);
+            if (ok) {
+                SectorInfo info = sectorInfos.get(sector);
+                info.unlocked = true;
+                info.key = key;
+                info.keyType = asKeyA ? "Key A" : "Key B";
+                info.blocks = readSectorBlocks(mifare, sector);
+                KeyDictionary.addManualKey(key);
+                mifare.close();
+                Toast.makeText(this, "Успех! Секторът е отключен.", Toast.LENGTH_SHORT).show();
+                dialog.dismiss();
+                rebuildUI(null);
+            } else {
+                mifare.close();
+                Toast.makeText(this, "Ключът не съвпадна за този сектор", Toast.LENGTH_SHORT).show();
             }
-            mifare.close();
         } catch (IOException e) {
-            e.printStackTrace();
+            Toast.makeText(this, "Грешка: " + e.getMessage() + " — долепи картата по-близо", Toast.LENGTH_SHORT).show();
         }
     }
 
-    private String bytesToHex(byte[] bytes) {
+    private void showWriteBlockDialog(SectorInfo info) {
+        int blockCount = info.blocks.length;
+        int trailerIndex = blockCount - 1;
+
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(32, 16, 32, 16);
+
+        TextView warn = new TextView(this);
+        warn.setText("Внимание: грешен запис може трайно да повреди картата.\n"
+            + "Блок " + trailerIndex + " (последният в сектора) съдържа ключовете "
+            + "и правата за достъп — грешка там може да заключи сектора завинаги.");
+        warn.setTextColor(Color.RED);
+        layout.addView(warn);
+
+        TextView blockLabel = new TextView(this);
+        blockLabel.setText("Номер на блок в сектора (0.." + trailerIndex + "):");
+        layout.addView(blockLabel);
+
+        EditText blockInput = new EditText(this);
+        blockInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        layout.addView(blockInput);
+
+        TextView dataLabel = new TextView(this);
+        dataLabel.setText("Нови данни (32 hex символа = 16 байта):");
+        layout.addView(dataLabel);
+
+        EditText dataInput = new EditText(this);
+        layout.addView(dataInput);
+
+        new AlertDialog.Builder(this)
+            .setTitle("Запис в сектор " + info.sector)
+            .setView(layout)
+            .setNegativeButton("Отказ", null)
+            .setPositiveButton("Запиши", (d, which) ->
+                confirmAndWriteBlock(info, blockInput.getText().toString().trim(),
+                    dataInput.getText().toString().trim().toUpperCase(), trailerIndex))
+            .show();
+    }
+
+    private void confirmAndWriteBlock(SectorInfo info, String blockStr, String dataStr, int trailerIndex) {
+        int blockIndex;
+        try {
+            blockIndex = Integer.parseInt(blockStr);
+        } catch (NumberFormatException e) {
+            Toast.makeText(this, "Невалиден номер на блок", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (blockIndex < 0 || blockIndex > trailerIndex) {
+            Toast.makeText(this, "Блокът трябва да е между 0 и " + trailerIndex, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!dataStr.matches("[0-9A-F]{32}")) {
+            Toast.makeText(this, "Данните трябва да са точно 32 hex символа (16 байта)", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        String question = blockIndex == trailerIndex
+            ? "Това е TRAILER блокът — съдържа ключовете и правата за достъп. Грешка тук може да заключи сектора ЗАВИНАГИ. Сигурен ли си?"
+            : "Ще презапишеш блок " + blockIndex + " в сектор " + info.sector + ". Продължаваш ли?";
+
+        new AlertDialog.Builder(this)
+            .setTitle("Потвърждение")
+            .setMessage(question)
+            .setNegativeButton("Отказ", null)
+            .setPositiveButton("Да, презапиши", (d, which) ->
+                performWrite(info, blockIndex, KeyDictionary.hexToBytes(dataStr)))
+            .show();
+    }
+
+    private void performWrite(SectorInfo info, int blockIndex, byte[] data) {
+        if (currentTag == null) {
+            Toast.makeText(this, "Долепи картата отново", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        MifareClassic mifare = MifareClassic.get(currentTag);
+        if (mifare == null) {
+            Toast.makeText(this, "Картата вече не е достъпна", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            mifare.connect();
+            boolean auth = "Key A".equals(info.keyType)
+                ? mifare.authenticateSectorWithKeyA(info.sector, info.key)
+                : mifare.authenticateSectorWithKeyB(info.sector, info.key);
+            if (!auth) {
+                mifare.close();
+                Toast.makeText(this, "Автентикацията отпадна — долепи картата по-близо и опитай пак", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            int absoluteBlock = mifare.sectorToBlock(info.sector) + blockIndex;
+            mifare.writeBlock(absoluteBlock, data);
+            info.blocks = readSectorBlocks(mifare, info.sector);
+            mifare.close();
+            Toast.makeText(this, "Записано успешно.", Toast.LENGTH_SHORT).show();
+            rebuildUI(null);
+        } catch (IOException e) {
+            Toast.makeText(this, "Грешка при запис: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void copyUidToClipboard() {
+        if (currentTag == null) {
+            Toast.makeText(this, "Няма сканирана карта", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String uidHex = KeyDictionary.bytesToHex(currentTag.getId());
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        cm.setPrimaryClip(ClipData.newPlainText("NFC UID", uidHex));
+        Toast.makeText(this, "UID копиран: " + uidHex, Toast.LENGTH_SHORT).show();
+    }
+
+    private void exportDump() {
+        if (currentTag == null || sectorInfos.isEmpty()) {
+            Toast.makeText(this, "Няма сканирана карта за експорт", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String uidHex = KeyDictionary.bytesToHex(currentTag.getId());
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/json");
+        intent.putExtra(Intent.EXTRA_TITLE, "nfc_dump_" + uidHex + ".json");
+        startActivityForResult(intent, REQUEST_EXPORT_DUMP);
+    }
+
+    private JSONObject buildDumpJson() throws JSONException {
+        JSONObject root = new JSONObject();
+        root.put("uid", KeyDictionary.bytesToHex(currentTag.getId()));
+
+        NfcA nfcA = NfcA.get(currentTag);
+        if (nfcA != null) {
+            root.put("atqa", KeyDictionary.bytesToHex(nfcA.getAtqa()));
+            root.put("sak", String.format("%02X", nfcA.getSak()));
+        }
+
+        JSONArray sectorsJson = new JSONArray();
+        for (SectorInfo info : sectorInfos) {
+            JSONObject sJson = new JSONObject();
+            sJson.put("sector", info.sector);
+            sJson.put("unlocked", info.unlocked);
+            if (info.unlocked) {
+                sJson.put("key", KeyDictionary.bytesToHex(info.key));
+                sJson.put("keyType", info.keyType);
+                JSONArray blocksJson = new JSONArray();
+                for (byte[] block : info.blocks) {
+                    blocksJson.put(KeyDictionary.bytesToHex(block));
+                }
+                sJson.put("blocks", blocksJson);
+            }
+            sectorsJson.put(sJson);
+        }
+        root.put("sectors", sectorsJson);
+        return root;
+    }
+
+    private void importDump() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQUEST_IMPORT_DUMP);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+
+        if (requestCode == REQUEST_EXPORT_DUMP) {
+            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                JSONObject json = buildDumpJson();
+                os.write(json.toString(2).getBytes(StandardCharsets.UTF_8));
+                Toast.makeText(this, "Dump-ът е запазен успешно.", Toast.LENGTH_SHORT).show();
+            } catch (IOException | JSONException e) {
+                Toast.makeText(this, "Грешка при запазване: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        } else if (requestCode == REQUEST_IMPORT_DUMP) {
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
+                BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) sb.append(line);
+                importedDump = new JSONObject(sb.toString());
+                String importedUid = importedDump.optString("uid", "?");
+                Toast.makeText(this, "Dump импортиран (UID: " + importedUid + ")", Toast.LENGTH_SHORT).show();
+                rebuildUI(null);
+            } catch (IOException | JSONException e) {
+                Toast.makeText(this, "Грешка при импорт: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void compareWithImported() {
+        if (importedDump == null) {
+            Toast.makeText(this, "Няма импортиран dump", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (currentTag == null || sectorInfos.isEmpty()) {
+            Toast.makeText(this, "Долепи карта за текущо сравнение", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
         StringBuilder sb = new StringBuilder();
-        for (byte b : bytes) sb.append(String.format("%02X ", b));
-        return sb.toString();
-    }
-
-    private static byte[] hex(String s) {
-        int len = s.length();
-        byte[] data = new byte[len / 2];
-        for (int i = 0; i < len; i += 2) {
-            data[i / 2] = (byte) ((Character.digit(s.charAt(i), 16) << 4)
-                + Character.digit(s.charAt(i + 1), 16));
+        String importedUid = importedDump.optString("uid", "?");
+        String currentUid = KeyDictionary.bytesToHex(currentTag.getId());
+        sb.append("Импортиран UID: ").append(importedUid).append("\n");
+        sb.append("Текущ UID: ").append(currentUid).append("\n");
+        if (!importedUid.equals(currentUid)) {
+            sb.append("⚠ Различни карти — сравнението може да не е смислено.\n");
         }
-        return data;
+        sb.append("\n");
+
+        try {
+            JSONArray importedSectors = importedDump.optJSONArray("sectors");
+            if (importedSectors == null) {
+                sb.append("Импортираният файл няма данни за сектори.");
+            } else {
+                for (int i = 0; i < importedSectors.length(); i++) {
+                    JSONObject impSector = importedSectors.getJSONObject(i);
+                    int sectorNum = impSector.getInt("sector");
+                    boolean impUnlocked = impSector.optBoolean("unlocked", false);
+
+                    if (sectorNum >= sectorInfos.size()) continue;
+                    SectorInfo current = sectorInfos.get(sectorNum);
+
+                    if (!impUnlocked && !current.unlocked) continue;
+                    if (impUnlocked != current.unlocked) {
+                        sb.append("Сектор ").append(sectorNum).append(": статус се промени (")
+                          .append(impUnlocked ? "беше отключен" : "беше заключен").append(" → ")
+                          .append(current.unlocked ? "сега отключен" : "сега заключен").append(")\n");
+                        continue;
+                    }
+                    if (!impUnlocked) continue;
+
+                    JSONArray impBlocks = impSector.getJSONArray("blocks");
+                    boolean anyDiff = false;
+                    for (int b = 0; b < impBlocks.length() && b < current.blocks.length; b++) {
+                        String impHex = impBlocks.getString(b);
+                        String curHex = KeyDictionary.bytesToHex(current.blocks[b]);
+                        if (!impHex.equals(curHex)) {
+                            sb.append("Сектор ").append(sectorNum).append(" Блок ").append(b)
+                              .append(": ").append(impHex).append(" → ").append(curHex).append("\n");
+                            anyDiff = true;
+                        }
+                    }
+                    if (!anyDiff) {
+                        sb.append("Сектор ").append(sectorNum).append(": няма промяна\n");
+                    }
+                }
+            }
+        } catch (JSONException e) {
+            sb.append("Грешка при разчитане на dump-а: ").append(e.getMessage());
+        }
+
+        TextView tv = new TextView(this);
+        tv.setText(sb.toString());
+        tv.setTextIsSelectable(true);
+        tv.setPadding(32, 16, 32, 16);
+        new AlertDialog.Builder(this)
+            .setTitle("Сравнение с импортиран dump")
+            .setView(tv)
+            .setPositiveButton("Затвори", null)
+            .show();
     }
 }
