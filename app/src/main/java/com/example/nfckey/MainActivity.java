@@ -46,8 +46,20 @@ public class MainActivity extends Activity {
 
     private Tag currentTag;
     private String cardInfoText = "";
+    private String specialMessage = "Долепи NFC карта до телефона...";
     private List<SectorInfo> sectorInfos = new ArrayList<>();
     private JSONObject importedDump = null;
+    private boolean showOnlyUnlocked = false;
+
+    private volatile boolean busy = false;
+    private volatile boolean operationCancelled = false;
+    private String busyLabel = "";
+    private int busyDone = 0;
+    private int busyTotal = 0;
+    private int busyDetail = 0;
+
+    private boolean cloneArmed = false;
+    private List<SectorInfo> cloneSource = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -63,11 +75,12 @@ public class MainActivity extends Activity {
 
         nfcAdapter = NfcAdapter.getDefaultAdapter(this);
         if (nfcAdapter == null) {
-            showMessage("Това устройство няма NFC.");
+            specialMessage = "Това устройство няма NFC.";
         } else {
-            showMessage("Долепи NFC карта до телефона...\n\nРечник: "
-                + KeyDictionary.standardKeyCount() + " стандартни ключа.");
+            specialMessage = "Долепи NFC карта до телефона...\n\nРечник: "
+                + KeyDictionary.standardKeyCount() + " стандартни ключа.";
         }
+        renderScreen();
     }
 
     @Override
@@ -94,39 +107,97 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         Tag tag = intent.getParcelableExtra(NfcAdapter.EXTRA_TAG);
-        if (tag != null) processTag(tag);
+        if (tag == null) return;
+
+        if (busy) {
+            Toast.makeText(this, "Вече тече операция — изчакай или спри.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (cloneArmed) {
+            cloneArmed = false;
+            startClone(tag);
+        } else {
+            startScan(tag);
+        }
     }
 
-    private void processTag(Tag tag) {
+    private void startScan(Tag tag) {
         currentTag = tag;
+        specialMessage = null;
         cardInfoText = describeTag(tag);
         sectorInfos = new ArrayList<>();
 
         MifareClassic mifare = MifareClassic.get(tag);
         if (mifare == null) {
-            rebuildUI("Не е MIFARE Classic (виж технологиите по-горе).");
+            specialMessage = "Не е MIFARE Classic (виж технологиите по-горе).";
+            renderScreen();
             return;
         }
 
+        operationCancelled = false;
+        busy = true;
+        busyLabel = "Сканиране";
+        busyDone = 0;
+        busyDetail = 0;
+        renderScreen();
+
+        new Thread(() -> runScan(mifare)).start();
+    }
+
+    private void runScan(MifareClassic mifare) {
+        List<SectorInfo> collected = new ArrayList<>();
+        int sectorCount;
         try {
             mifare.connect();
-            int sectorCount = mifare.getSectorCount();
+            sectorCount = mifare.getSectorCount();
+            busyTotal = sectorCount;
+
             for (int sector = 0; sector < sectorCount; sector++) {
+                if (operationCancelled) break;
+
                 SectorInfo info = new SectorInfo(sector);
-                KeyAttempt attempt = tryAllKeys(mifare, sector);
+                KeyAttempt attempt = tryAllKeysCancelable(mifare, sector);
                 if (attempt != null) {
                     info.unlocked = true;
                     info.key = attempt.key;
                     info.keyType = attempt.keyType;
-                    info.blocks = readSectorBlocks(mifare, sector);
+                    try {
+                        info.blocks = readSectorBlocks(mifare, sector);
+                    } catch (IOException e) {
+                        info.unlocked = false;
+                    }
                 }
-                sectorInfos.add(info);
+                collected.add(info);
+
+                final List<SectorInfo> snapshot = new ArrayList<>(collected);
+                final int doneNow = sector + 1;
+                runOnUiThread(() -> {
+                    sectorInfos = snapshot;
+                    busyDone = doneNow;
+                    busyDetail = 0;
+                    renderScreen();
+                });
+            }
+
+            for (int sector = collected.size(); sector < sectorCount; sector++) {
+                SectorInfo info = new SectorInfo(sector);
+                info.scanned = false;
+                collected.add(info);
             }
             mifare.close();
         } catch (IOException e) {
-            Toast.makeText(this, "Грешка при четене: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            final String msg = e.getMessage();
+            runOnUiThread(() -> Toast.makeText(this,
+                "Връзката с картата прекъсна: " + msg + " — резултатите дотук са запазени.",
+                Toast.LENGTH_LONG).show());
         }
-        rebuildUI(null);
+
+        final List<SectorInfo> finalList = collected;
+        runOnUiThread(() -> {
+            sectorInfos = finalList;
+            busy = false;
+            renderScreen();
+        });
     }
 
     private byte[][] readSectorBlocks(MifareClassic mifare, int sector) throws IOException {
@@ -148,13 +219,21 @@ public class MainActivity extends Activity {
         }
     }
 
-    private KeyAttempt tryAllKeys(MifareClassic mifare, int sector) {
+    private KeyAttempt tryAllKeysCancelable(MifareClassic mifare, int sector) {
+        int attempts = 0;
         for (byte[] key : KeyDictionary.allKeysInOrder()) {
+            if (operationCancelled) return null;
+            attempts++;
+            if (attempts % 40 == 0) {
+                final int a = attempts;
+                runOnUiThread(() -> { busyDetail = a; renderScreen(); });
+            }
             try {
                 if (mifare.authenticateSectorWithKeyA(sector, key)) {
                     return new KeyAttempt(key, "Key A");
                 }
             } catch (IOException ignored) { }
+            if (operationCancelled) return null;
             try {
                 if (mifare.authenticateSectorWithKeyB(sector, key)) {
                     return new KeyAttempt(key, "Key B");
@@ -162,6 +241,101 @@ public class MainActivity extends Activity {
             } catch (IOException ignored) { }
         }
         return null;
+    }
+
+    private boolean hasAnyUnlockedSector() {
+        for (SectorInfo info : sectorInfos) {
+            if (info.unlocked) return true;
+        }
+        return false;
+    }
+
+    private void armClone() {
+        if (!hasAnyUnlockedSector()) {
+            Toast.makeText(this, "Няма отключени сектори за клониране", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Клониране на карта")
+            .setMessage("Ще запишеш данните на тази карта върху следващата карта, "
+                + "която допреш. Използвай само собствена празна/презаписваема карта — "
+                + "записът е необратим. Продължаваш ли?")
+            .setNegativeButton("Отказ", null)
+            .setPositiveButton("Да, готов съм", (d, w) -> {
+                cloneSource = new ArrayList<>();
+                for (SectorInfo info : sectorInfos) {
+                    if (info.unlocked) cloneSource.add(info);
+                }
+                cloneArmed = true;
+                Toast.makeText(this, "Сега допри НОВАТА (празна) карта до телефона", Toast.LENGTH_LONG).show();
+            })
+            .show();
+    }
+
+    private void startClone(Tag tag) {
+        MifareClassic mifare = MifareClassic.get(tag);
+        if (mifare == null) {
+            Toast.makeText(this, "Новата карта не е MIFARE Classic", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        operationCancelled = false;
+        busy = true;
+        busyLabel = "Клониране";
+        busyDone = 0;
+        busyTotal = cloneSource.size();
+        renderScreen();
+
+        new Thread(() -> runClone(mifare)).start();
+    }
+
+    private void runClone(MifareClassic mifare) {
+        int written = 0;
+        int failed = 0;
+        try {
+            mifare.connect();
+            for (SectorInfo src : cloneSource) {
+                if (operationCancelled) break;
+
+                boolean auth = false;
+                try {
+                    auth = mifare.authenticateSectorWithKeyA(src.sector, KeyDictionary.hexToBytes("FFFFFFFFFFFF"));
+                } catch (IOException ignored) { }
+                if (!auth) {
+                    try {
+                        auth = "Key B".equals(src.keyType)
+                            ? mifare.authenticateSectorWithKeyB(src.sector, src.key)
+                            : mifare.authenticateSectorWithKeyA(src.sector, src.key);
+                    } catch (IOException ignored) { }
+                }
+                if (!auth) {
+                    failed++;
+                    continue;
+                }
+
+                int firstBlock = mifare.sectorToBlock(src.sector);
+                for (int b = 0; b < src.blocks.length; b++) {
+                    if (src.sector == 0 && b == 0) continue;
+                    try {
+                        mifare.writeBlock(firstBlock + b, src.blocks[b]);
+                    } catch (IOException ignored) { }
+                }
+                written++;
+                final int w = written;
+                runOnUiThread(() -> { busyDone = w; renderScreen(); });
+            }
+            mifare.close();
+        } catch (IOException e) {
+            final String msg = e.getMessage();
+            runOnUiThread(() -> Toast.makeText(this, "Грешка при клониране: " + msg, Toast.LENGTH_LONG).show());
+        }
+
+        final int w = written, f = failed;
+        runOnUiThread(() -> {
+            busy = false;
+            Toast.makeText(this, "Клониране завършено: " + w + " сектора записани, "
+                + f + " неуспешни.", Toast.LENGTH_LONG).show();
+            renderScreen();
+        });
     }
 
     private String describeTag(Tag tag) {
@@ -219,15 +393,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showMessage(String text) {
-        rootLayout.removeAllViews();
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextIsSelectable(true);
-        rootLayout.addView(tv);
-    }
-
-    private void rebuildUI(String overrideMessage) {
+    private void renderScreen() {
         rootLayout.removeAllViews();
 
         TextView header = new TextView(this);
@@ -235,20 +401,35 @@ public class MainActivity extends Activity {
         header.setTextIsSelectable(true);
         rootLayout.addView(header);
 
-        if (overrideMessage != null) {
+        if (specialMessage != null) {
             TextView msg = new TextView(this);
-            msg.setText(overrideMessage);
+            msg.setText(specialMessage);
             rootLayout.addView(msg);
             return;
         }
 
         addSpacing();
-        addToolButton("Копирай UID", v -> copyUidToClipboard());
-        addToolButton("Въведи ключ ръчно...", v -> showManualKeyDialog(-1));
-        addToolButton("Експортирай dump...", v -> exportDump());
-        addToolButton("Импортирай dump...", v -> importDump());
-        if (importedDump != null) {
-            addToolButton("Сравни с импортиран dump", v -> compareWithImported());
+        if (busy) {
+            TextView status = new TextView(this);
+            String detail = busyDetail > 0 ? " (опит " + busyDetail + ")" : "";
+            status.setText(busyLabel + "... " + busyDone + "/" + busyTotal + detail
+                + "\nДръж картата неподвижно на гърба на телефона.");
+            rootLayout.addView(status);
+            addToolButton("Спри", v -> operationCancelled = true);
+        } else {
+            addToolButton("Копирай UID", v -> copyUidToClipboard());
+            addToolButton("Въведи ключ ръчно...", v -> showManualKeyDialog(-1));
+            addToolButton("Копирай целия dump (текст)", v -> copyFullDumpText());
+            addToolButton("Експортирай dump...", v -> exportDump());
+            addToolButton("Импортирай dump...", v -> importDump());
+            addToolButton(showOnlyUnlocked ? "Покажи всички сектори" : "Покажи само отключените",
+                v -> { showOnlyUnlocked = !showOnlyUnlocked; renderScreen(); });
+            if (importedDump != null) {
+                addToolButton("Сравни с импортиран dump", v -> compareWithImported());
+            }
+            if (hasAnyUnlockedSector()) {
+                addToolButton("Клонирай тази карта върху нова...", v -> armClone());
+            }
         }
 
         addSpacing();
@@ -257,13 +438,22 @@ public class MainActivity extends Activity {
         rootLayout.addView(sectorsLabel);
 
         for (SectorInfo info : sectorInfos) {
+            if (showOnlyUnlocked && !info.unlocked) continue;
             Button b = new Button(this);
-            if (info.unlocked) {
+            if (!info.scanned) {
+                b.setText("Сектор " + info.sector + "  —  ⏸ не е сканиран");
+            } else if (info.unlocked) {
                 b.setText("Сектор " + info.sector + "  —  ✓ отключен (" + info.keyType + ")");
             } else {
                 b.setText("Сектор " + info.sector + "  —  ✗ заключен");
             }
-            b.setOnClickListener(v -> showSectorDialog(info));
+            b.setOnClickListener(v -> {
+                if (!info.scanned) {
+                    Toast.makeText(this, "Този сектор не е сканиран (сканирането е спряно рано)", Toast.LENGTH_SHORT).show();
+                } else {
+                    showSectorDialog(info);
+                }
+            });
             rootLayout.addView(b);
         }
     }
@@ -398,7 +588,7 @@ public class MainActivity extends Activity {
                 mifare.close();
                 Toast.makeText(this, "Успех! Секторът е отключен.", Toast.LENGTH_SHORT).show();
                 dialog.dismiss();
-                rebuildUI(null);
+                renderScreen();
             } else {
                 mifare.close();
                 Toast.makeText(this, "Ключът не съвпадна за този сектор", Toast.LENGTH_SHORT).show();
@@ -503,7 +693,7 @@ public class MainActivity extends Activity {
             info.blocks = readSectorBlocks(mifare, info.sector);
             mifare.close();
             Toast.makeText(this, "Записано успешно.", Toast.LENGTH_SHORT).show();
-            rebuildUI(null);
+            renderScreen();
         } catch (IOException e) {
             Toast.makeText(this, "Грешка при запис: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
@@ -518,6 +708,30 @@ public class MainActivity extends Activity {
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         cm.setPrimaryClip(ClipData.newPlainText("NFC UID", uidHex));
         Toast.makeText(this, "UID копиран: " + uidHex, Toast.LENGTH_SHORT).show();
+    }
+
+    private void copyFullDumpText() {
+        if (currentTag == null || sectorInfos.isEmpty()) {
+            Toast.makeText(this, "Няма сканирана карта", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(cardInfoText).append("\n\n");
+        for (SectorInfo info : sectorInfos) {
+            if (!info.unlocked) {
+                sb.append("Сектор ").append(info.sector).append(": заключен\n");
+                continue;
+            }
+            sb.append("Сектор ").append(info.sector).append(" [").append(info.keyType)
+              .append(" = ").append(KeyDictionary.bytesToHex(info.key)).append("]\n");
+            for (int b = 0; b < info.blocks.length; b++) {
+                sb.append("  B").append(b).append(": ")
+                  .append(KeyDictionary.bytesToHex(info.blocks[b])).append("\n");
+            }
+        }
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        cm.setPrimaryClip(ClipData.newPlainText("NFC dump", sb.toString()));
+        Toast.makeText(this, "Целият dump е копиран в клипборда", Toast.LENGTH_SHORT).show();
     }
 
     private void exportDump() {
@@ -593,7 +807,7 @@ public class MainActivity extends Activity {
                 importedDump = new JSONObject(sb.toString());
                 String importedUid = importedDump.optString("uid", "?");
                 Toast.makeText(this, "Dump импортиран (UID: " + importedUid + ")", Toast.LENGTH_SHORT).show();
-                rebuildUI(null);
+                renderScreen();
             } catch (IOException | JSONException e) {
                 Toast.makeText(this, "Грешка при импорт: " + e.getMessage(), Toast.LENGTH_LONG).show();
             }
