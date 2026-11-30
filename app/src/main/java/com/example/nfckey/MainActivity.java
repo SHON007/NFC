@@ -2,20 +2,30 @@ package com.example.nfckey;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.KeyguardManager;
 import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
+import android.nfc.FormatException;
+import android.nfc.NdefMessage;
+import android.nfc.NdefRecord;
 import android.nfc.NfcAdapter;
 import android.nfc.Tag;
 import android.nfc.tech.MifareClassic;
+import android.nfc.tech.Ndef;
+import android.nfc.tech.NdefFormatable;
 import android.nfc.tech.NfcA;
 import android.os.Bundle;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -40,9 +50,19 @@ public class MainActivity extends Activity {
 
     private static final int REQUEST_EXPORT_DUMP = 1001;
     private static final int REQUEST_IMPORT_DUMP = 1002;
+    private static final int REQUEST_UNLOCK = 2001;
+    private static final long RELOCK_TIMEOUT_MS = 60_000;
+
+    private enum Tab { READ, WRITE, OTHER, TASKS }
 
     private NfcAdapter nfcAdapter;
-    private LinearLayout rootLayout;
+    private LinearLayout tabBarRow;
+    private LinearLayout tabContent;
+    private Tab activeTab = Tab.READ;
+
+    private boolean unlocked = false;
+    private long backgroundedAt = 0;
+    private SharedPreferences prefs;
 
     private Tag currentTag;
     private String cardInfoText = "";
@@ -58,21 +78,35 @@ public class MainActivity extends Activity {
     private int busyTotal = 0;
     private int busyDetail = 0;
 
-    private boolean cloneArmed = false;
-    private List<SectorInfo> cloneSource = null;
+    private interface PendingAction {
+        String armMessage();
+        void execute(Tag tag);
+    }
+    private PendingAction pendingAction = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        KeyDictionary.load(this);
+        prefs = getSharedPreferences("nfckey_prefs", MODE_PRIVATE);
+
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+
+        tabBarRow = new LinearLayout(this);
+        tabBarRow.setOrientation(LinearLayout.HORIZONTAL);
+        outer.addView(tabBarRow);
 
         ScrollView scroll = new ScrollView(this);
-        rootLayout = new LinearLayout(this);
-        rootLayout.setOrientation(LinearLayout.VERTICAL);
-        rootLayout.setPadding(24, 24, 24, 24);
-        scroll.addView(rootLayout);
-        setContentView(scroll);
+        tabContent = new LinearLayout(this);
+        tabContent.setOrientation(LinearLayout.VERTICAL);
+        tabContent.setPadding(24, 24, 24, 24);
+        scroll.addView(tabContent);
+        outer.addView(scroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        setContentView(outer);
+
+        KeyDictionary.load(this);
         nfcAdapter = NfcAdapter.getDefaultAdapter(this);
         if (nfcAdapter == null) {
             specialMessage = "Това устройство няма NFC.";
@@ -80,12 +114,68 @@ public class MainActivity extends Activity {
             specialMessage = "Долепи NFC карта до телефона...\n\nРечник: "
                 + KeyDictionary.standardKeyCount() + " стандартни ключа.";
         }
-        renderScreen();
+
+        buildTabBar();
+        renderActiveTab();
+
+        if (!prefs.getBoolean("disclaimer_accepted", false)) {
+            showDisclaimer();
+        } else {
+            requireDeviceUnlock();
+        }
+    }
+
+    private void showDisclaimer() {
+        new AlertDialog.Builder(this)
+            .setTitle("Отговорна употреба")
+            .setMessage("Това приложение чете, анализира и записва MIFARE Classic карти. "
+                + "Използвай го само върху карти, които притежаваш, или за които имаш изрично "
+                + "разрешение от собственика им. Използването му върху чужди карти без съгласие "
+                + "може да е незаконно и носи наказателна отговорност в повечето държави.\n\n"
+                + "Натискайки \"Разбирам и приемам\", потвърждаваш, че ще го ползваш отговорно.")
+            .setCancelable(false)
+            .setPositiveButton("Разбирам и приемам", (d, w) -> {
+                prefs.edit().putBoolean("disclaimer_accepted", true).apply();
+                requireDeviceUnlock();
+            })
+            .setNegativeButton("Отказ (затвори)", (d, w) -> finish())
+            .show();
+    }
+
+    private void requireDeviceUnlock() {
+        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        if (km == null || !km.isDeviceSecure()) {
+            if (!prefs.getBoolean("no_lock_warned", false)) {
+                prefs.edit().putBoolean("no_lock_warned", true).apply();
+                Toast.makeText(this, "Съвет: за по-добра защита, задай PIN/отпечатък на телефона.", Toast.LENGTH_LONG).show();
+            }
+            unlocked = true;
+            return;
+        }
+        Intent intent = km.createConfirmDeviceCredentialIntent(
+            "Отключване на NFC Key Tool", "Потвърди самоличността си, за да продължиш");
+        if (intent != null) {
+            startActivityForResult(intent, REQUEST_UNLOCK);
+        } else {
+            unlocked = true;
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        if (unlocked && backgroundedAt > 0
+            && (System.currentTimeMillis() - backgroundedAt) > RELOCK_TIMEOUT_MS) {
+            unlocked = false;
+        }
+        backgroundedAt = 0;
+
+        if (!unlocked) {
+            if (prefs.getBoolean("disclaimer_accepted", false)) {
+                requireDeviceUnlock();
+            }
+            return;
+        }
         if (nfcAdapter != null) {
             PendingIntent pendingIntent = PendingIntent.getActivity(
                 this, 0, new Intent(this, getClass())
@@ -98,6 +188,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        backgroundedAt = System.currentTimeMillis();
         if (nfcAdapter != null) {
             nfcAdapter.disableForegroundDispatch(this);
         }
@@ -106,6 +197,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (!unlocked) return;
         Tag tag = intent.getParcelableExtra(NfcAdapter.EXTRA_TAG);
         if (tag == null) return;
 
@@ -113,12 +205,161 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "Вече тече операция — изчакай или спри.", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (cloneArmed) {
-            cloneArmed = false;
-            startClone(tag);
-        } else {
+        if (pendingAction != null) {
+            PendingAction action = pendingAction;
+            pendingAction = null;
+            action.execute(tag);
+        } else if (activeTab == Tab.READ) {
             startScan(tag);
+        } else {
+            Toast.makeText(this, "Избери действие в този таб, после допри картата отново.", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    private void arm(PendingAction action) {
+        pendingAction = action;
+        Toast.makeText(this, action.armMessage(), Toast.LENGTH_LONG).show();
+    }
+
+    private void showBusyOnReadTab(String label, int total) {
+        activeTab = Tab.READ;
+        buildTabBar();
+        busy = true;
+        operationCancelled = false;
+        busyLabel = label;
+        busyDone = 0;
+        busyTotal = total;
+        busyDetail = 0;
+        renderReadPanel();
+    }
+
+    private void refreshReadPanelIfActive() {
+        if (activeTab == Tab.READ) renderReadPanel();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+
+        if (requestCode == REQUEST_UNLOCK) {
+            if (resultCode == Activity.RESULT_OK) {
+                unlocked = true;
+                if (nfcAdapter != null) {
+                    PendingIntent pendingIntent = PendingIntent.getActivity(
+                        this, 0, new Intent(this, getClass())
+                            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                        PendingIntent.FLAG_MUTABLE);
+                    nfcAdapter.enableForegroundDispatch(this, pendingIntent, null, null);
+                }
+            } else {
+                Toast.makeText(this, "Удостоверяването е отказано — приложението се затваря.", Toast.LENGTH_LONG).show();
+                finish();
+            }
+            return;
+        }
+
+        if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+
+        if (requestCode == REQUEST_EXPORT_DUMP) {
+            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                JSONObject json = buildDumpJson();
+                os.write(json.toString(2).getBytes(StandardCharsets.UTF_8));
+                Toast.makeText(this, "Dump-ът е запазен успешно.", Toast.LENGTH_SHORT).show();
+            } catch (IOException | JSONException e) {
+                Toast.makeText(this, "Грешка при запазване: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        } else if (requestCode == REQUEST_IMPORT_DUMP) {
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
+                BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) sb.append(line);
+                importedDump = new JSONObject(sb.toString());
+                String importedUid = importedDump.optString("uid", "?");
+                Toast.makeText(this, "Dump импортиран (UID: " + importedUid + ")", Toast.LENGTH_SHORT).show();
+                refreshReadPanelIfActive();
+            } catch (IOException | JSONException e) {
+                Toast.makeText(this, "Грешка при импорт: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void buildTabBar() {
+        tabBarRow.removeAllViews();
+        addTabButton("ЧЕТЕНЕ", Tab.READ);
+        addTabButton("ЗАПИС", Tab.WRITE);
+        addTabButton("ДРУГИ", Tab.OTHER);
+        addTabButton("ЗАДАЧИ", Tab.TASKS);
+        addAboutButton();
+    }
+
+    private void addTabButton(String label, Tab t) {
+        Button b = new Button(this);
+        b.setText((activeTab == t ? "▶ " : "") + label);
+        b.setOnClickListener(v -> {
+            activeTab = t;
+            buildTabBar();
+            renderActiveTab();
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tabBarRow.addView(b, lp);
+    }
+
+    private void addAboutButton() {
+        Button b = new Button(this);
+        b.setText("ⓘ");
+        b.setOnClickListener(v -> showAboutDialog());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tabBarRow.addView(b, lp);
+    }
+
+    private void showAboutDialog() {
+        String versionName = "?";
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            versionName = info.versionName;
+        } catch (PackageManager.NameNotFoundException ignored) { }
+
+        String message = "NFC Key Tool  v" + versionName + "\n\n"
+            + "Инструмент за четене, анализ и редактиране на MIFARE Classic карти: "
+            + "речник от " + KeyDictionary.standardKeyCount() + " познати ключа, "
+            + "ръчно въвеждане на ключ, запис на блокове, NDEF четене/запис, "
+            + "експорт/импорт на dump, клониране върху нова карта.\n\n"
+            + "Направено за лична употреба върху собствени карти.\n\n"
+            + "Използването върху карти без разрешение на собственика им може да е незаконно. "
+            + "Приложението не изпраща данни извън устройството.";
+
+        new AlertDialog.Builder(this)
+            .setTitle("Относно")
+            .setMessage(message)
+            .setPositiveButton("Затвори", null)
+            .show();
+    }
+
+    private void renderActiveTab() {
+        tabContent.removeAllViews();
+        switch (activeTab) {
+            case READ:  renderReadPanel();  break;
+            case WRITE: renderWritePanel(); break;
+            case OTHER: renderOtherPanel(); break;
+            case TASKS: renderTasksPanel(); break;
+        }
+    }
+
+    private void addSpacing(LinearLayout container) {
+        View spacer = new View(this);
+        spacer.setMinimumHeight(24);
+        container.addView(spacer);
+    }
+
+    private void addToolButton(LinearLayout container, String label, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setOnClickListener(listener);
+        container.addView(b);
     }
 
     private void startScan(Tag tag) {
@@ -130,17 +371,11 @@ public class MainActivity extends Activity {
         MifareClassic mifare = MifareClassic.get(tag);
         if (mifare == null) {
             specialMessage = "Не е MIFARE Classic (виж технологиите по-горе).";
-            renderScreen();
+            refreshReadPanelIfActive();
             return;
         }
 
-        operationCancelled = false;
-        busy = true;
-        busyLabel = "Сканиране";
-        busyDone = 0;
-        busyDetail = 0;
-        renderScreen();
-
+        showBusyOnReadTab("Сканиране", 0);
         new Thread(() -> runScan(mifare)).start();
     }
 
@@ -175,7 +410,7 @@ public class MainActivity extends Activity {
                     sectorInfos = snapshot;
                     busyDone = doneNow;
                     busyDetail = 0;
-                    renderScreen();
+                    refreshReadPanelIfActive();
                 });
             }
 
@@ -196,7 +431,7 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> {
             sectorInfos = finalList;
             busy = false;
-            renderScreen();
+            refreshReadPanelIfActive();
         });
     }
 
@@ -226,7 +461,7 @@ public class MainActivity extends Activity {
             attempts++;
             if (attempts % 40 == 0) {
                 final int a = attempts;
-                runOnUiThread(() -> { busyDetail = a; renderScreen(); });
+                runOnUiThread(() -> { busyDetail = a; refreshReadPanelIfActive(); });
             }
             try {
                 if (mifare.authenticateSectorWithKeyA(sector, key)) {
@@ -255,45 +490,39 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "Няма отключени сектори за клониране", Toast.LENGTH_SHORT).show();
             return;
         }
+        List<SectorInfo> source = new ArrayList<>();
+        for (SectorInfo info : sectorInfos) {
+            if (info.unlocked) source.add(info);
+        }
         new AlertDialog.Builder(this)
             .setTitle("Клониране на карта")
             .setMessage("Ще запишеш данните на тази карта върху следващата карта, "
                 + "която допреш. Използвай само собствена празна/презаписваема карта — "
                 + "записът е необратим. Продължаваш ли?")
             .setNegativeButton("Отказ", null)
-            .setPositiveButton("Да, готов съм", (d, w) -> {
-                cloneSource = new ArrayList<>();
-                for (SectorInfo info : sectorInfos) {
-                    if (info.unlocked) cloneSource.add(info);
-                }
-                cloneArmed = true;
-                Toast.makeText(this, "Сега допри НОВАТА (празна) карта до телефона", Toast.LENGTH_LONG).show();
-            })
+            .setPositiveButton("Да, готов съм", (d, w) -> arm(new PendingAction() {
+                public String armMessage() { return "Сега допри НОВАТА (празна) карта до телефона"; }
+                public void execute(Tag tag) { startClone(tag, source); }
+            }))
             .show();
     }
 
-    private void startClone(Tag tag) {
+    private void startClone(Tag tag, List<SectorInfo> source) {
         MifareClassic mifare = MifareClassic.get(tag);
         if (mifare == null) {
             Toast.makeText(this, "Новата карта не е MIFARE Classic", Toast.LENGTH_SHORT).show();
             return;
         }
-        operationCancelled = false;
-        busy = true;
-        busyLabel = "Клониране";
-        busyDone = 0;
-        busyTotal = cloneSource.size();
-        renderScreen();
-
-        new Thread(() -> runClone(mifare)).start();
+        showBusyOnReadTab("Клониране", source.size());
+        new Thread(() -> runClone(mifare, source)).start();
     }
 
-    private void runClone(MifareClassic mifare) {
+    private void runClone(MifareClassic mifare, List<SectorInfo> source) {
         int written = 0;
         int failed = 0;
         try {
             mifare.connect();
-            for (SectorInfo src : cloneSource) {
+            for (SectorInfo src : source) {
                 if (operationCancelled) break;
 
                 boolean auth = false;
@@ -321,7 +550,7 @@ public class MainActivity extends Activity {
                 }
                 written++;
                 final int w = written;
-                runOnUiThread(() -> { busyDone = w; renderScreen(); });
+                runOnUiThread(() -> { busyDone = w; refreshReadPanelIfActive(); });
             }
             mifare.close();
         } catch (IOException e) {
@@ -334,7 +563,7 @@ public class MainActivity extends Activity {
             busy = false;
             Toast.makeText(this, "Клониране завършено: " + w + " сектора записани, "
                 + f + " неуспешни.", Toast.LENGTH_LONG).show();
-            renderScreen();
+            refreshReadPanelIfActive();
         });
     }
 
@@ -393,49 +622,49 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void renderScreen() {
-        rootLayout.removeAllViews();
+    private void renderReadPanel() {
+        tabContent.removeAllViews();
 
         TextView header = new TextView(this);
         header.setText(cardInfoText);
         header.setTextIsSelectable(true);
-        rootLayout.addView(header);
+        tabContent.addView(header);
 
         if (specialMessage != null) {
             TextView msg = new TextView(this);
             msg.setText(specialMessage);
-            rootLayout.addView(msg);
+            tabContent.addView(msg);
             return;
         }
 
-        addSpacing();
+        addSpacing(tabContent);
         if (busy) {
             TextView status = new TextView(this);
             String detail = busyDetail > 0 ? " (опит " + busyDetail + ")" : "";
             status.setText(busyLabel + "... " + busyDone + "/" + busyTotal + detail
                 + "\nДръж картата неподвижно на гърба на телефона.");
-            rootLayout.addView(status);
-            addToolButton("Спри", v -> operationCancelled = true);
+            tabContent.addView(status);
+            addToolButton(tabContent, "Спри", v -> operationCancelled = true);
         } else {
-            addToolButton("Копирай UID", v -> copyUidToClipboard());
-            addToolButton("Въведи ключ ръчно...", v -> showManualKeyDialog(-1));
-            addToolButton("Копирай целия dump (текст)", v -> copyFullDumpText());
-            addToolButton("Експортирай dump...", v -> exportDump());
-            addToolButton("Импортирай dump...", v -> importDump());
-            addToolButton(showOnlyUnlocked ? "Покажи всички сектори" : "Покажи само отключените",
-                v -> { showOnlyUnlocked = !showOnlyUnlocked; renderScreen(); });
+            addToolButton(tabContent, "Копирай UID", v -> copyUidToClipboard());
+            addToolButton(tabContent, "Въведи ключ ръчно...", v -> showManualKeyDialog(-1));
+            addToolButton(tabContent, "Копирай целия dump (текст)", v -> copyFullDumpText());
+            addToolButton(tabContent, "Експортирай dump...", v -> exportDump());
+            addToolButton(tabContent, "Импортирай dump...", v -> importDump());
+            addToolButton(tabContent, showOnlyUnlocked ? "Покажи всички сектори" : "Покажи само отключените",
+                v -> { showOnlyUnlocked = !showOnlyUnlocked; refreshReadPanelIfActive(); });
             if (importedDump != null) {
-                addToolButton("Сравни с импортиран dump", v -> compareWithImported());
+                addToolButton(tabContent, "Сравни с импортиран dump", v -> compareWithImported());
             }
             if (hasAnyUnlockedSector()) {
-                addToolButton("Клонирай тази карта върху нова...", v -> armClone());
+                addToolButton(tabContent, "Клонирай тази карта върху нова...", v -> armClone());
             }
         }
 
-        addSpacing();
+        addSpacing(tabContent);
         TextView sectorsLabel = new TextView(this);
         sectorsLabel.setText("Сектори:");
-        rootLayout.addView(sectorsLabel);
+        tabContent.addView(sectorsLabel);
 
         for (SectorInfo info : sectorInfos) {
             if (showOnlyUnlocked && !info.unlocked) continue;
@@ -454,21 +683,8 @@ public class MainActivity extends Activity {
                     showSectorDialog(info);
                 }
             });
-            rootLayout.addView(b);
+            tabContent.addView(b);
         }
-    }
-
-    private void addSpacing() {
-        View spacer = new View(this);
-        spacer.setMinimumHeight(24);
-        rootLayout.addView(spacer);
-    }
-
-    private void addToolButton(String label, View.OnClickListener listener) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setOnClickListener(listener);
-        rootLayout.addView(b);
     }
 
     private void showSectorDialog(SectorInfo info) {
@@ -588,7 +804,7 @@ public class MainActivity extends Activity {
                 mifare.close();
                 Toast.makeText(this, "Успех! Секторът е отключен.", Toast.LENGTH_SHORT).show();
                 dialog.dismiss();
-                renderScreen();
+                refreshReadPanelIfActive();
             } else {
                 mifare.close();
                 Toast.makeText(this, "Ключът не съвпадна за този сектор", Toast.LENGTH_SHORT).show();
@@ -693,7 +909,7 @@ public class MainActivity extends Activity {
             info.blocks = readSectorBlocks(mifare, info.sector);
             mifare.close();
             Toast.makeText(this, "Записано успешно.", Toast.LENGTH_SHORT).show();
-            renderScreen();
+            refreshReadPanelIfActive();
         } catch (IOException e) {
             Toast.makeText(this, "Грешка при запис: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
@@ -784,36 +1000,6 @@ public class MainActivity extends Activity {
         startActivityForResult(intent, REQUEST_IMPORT_DUMP);
     }
 
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) return;
-        Uri uri = data.getData();
-
-        if (requestCode == REQUEST_EXPORT_DUMP) {
-            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                JSONObject json = buildDumpJson();
-                os.write(json.toString(2).getBytes(StandardCharsets.UTF_8));
-                Toast.makeText(this, "Dump-ът е запазен успешно.", Toast.LENGTH_SHORT).show();
-            } catch (IOException | JSONException e) {
-                Toast.makeText(this, "Грешка при запазване: " + e.getMessage(), Toast.LENGTH_LONG).show();
-            }
-        } else if (requestCode == REQUEST_IMPORT_DUMP) {
-            try (InputStream is = getContentResolver().openInputStream(uri)) {
-                BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) sb.append(line);
-                importedDump = new JSONObject(sb.toString());
-                String importedUid = importedDump.optString("uid", "?");
-                Toast.makeText(this, "Dump импортиран (UID: " + importedUid + ")", Toast.LENGTH_SHORT).show();
-                renderScreen();
-            } catch (IOException | JSONException e) {
-                Toast.makeText(this, "Грешка при импорт: " + e.getMessage(), Toast.LENGTH_LONG).show();
-            }
-        }
-    }
-
     private void compareWithImported() {
         if (importedDump == null) {
             Toast.makeText(this, "Няма импортиран dump", Toast.LENGTH_SHORT).show();
@@ -885,5 +1071,322 @@ public class MainActivity extends Activity {
             .setView(tv)
             .setPositiveButton("Затвори", null)
             .show();
+    }
+
+    private void renderWritePanel() {
+        TextView title = new TextView(this);
+        title.setText("Запис на NDEF съдържание върху таг");
+        tabContent.addView(title);
+        addSpacing(tabContent);
+
+        final boolean[] urlMode = {false};
+        TextView modeLabel = new TextView(this);
+        modeLabel.setText("Тип съдържание: Текст");
+        tabContent.addView(modeLabel);
+
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button textBtn = new Button(this);
+        textBtn.setText("Текст");
+        Button urlBtn = new Button(this);
+        urlBtn.setText("URL");
+        textBtn.setOnClickListener(v -> { urlMode[0] = false; modeLabel.setText("Тип съдържание: Текст"); });
+        urlBtn.setOnClickListener(v -> { urlMode[0] = true; modeLabel.setText("Тип съдържание: URL"); });
+        modeRow.addView(textBtn);
+        modeRow.addView(urlBtn);
+        tabContent.addView(modeRow);
+
+        addSpacing(tabContent);
+        TextView contentLabel = new TextView(this);
+        contentLabel.setText("Съдържание (текст или пълен URL, напр. https://...):");
+        tabContent.addView(contentLabel);
+
+        EditText contentInput = new EditText(this);
+        tabContent.addView(contentInput);
+
+        addSpacing(tabContent);
+        addToolButton(tabContent, "Запиши при следващ допир", v -> {
+            String content = contentInput.getText().toString().trim();
+            if (content.isEmpty()) {
+                Toast.makeText(this, "Въведи съдържание първо", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            boolean asUrl = urlMode[0];
+            arm(new PendingAction() {
+                public String armMessage() {
+                    return "Допри тага, за да запишеш " + (asUrl ? "URL" : "текст");
+                }
+                public void execute(Tag tag) { doWriteNdef(tag, content, asUrl); }
+            });
+        });
+    }
+
+    private NdefRecord createTextRecord(String text, String languageCode) {
+        byte[] langBytes = languageCode.getBytes(StandardCharsets.US_ASCII);
+        byte[] textBytes = text.getBytes(StandardCharsets.UTF_8);
+        byte[] payload = new byte[1 + langBytes.length + textBytes.length];
+        payload[0] = (byte) langBytes.length;
+        System.arraycopy(langBytes, 0, payload, 1, langBytes.length);
+        System.arraycopy(textBytes, 0, payload, 1 + langBytes.length, textBytes.length);
+        return new NdefRecord(NdefRecord.TNF_WELL_KNOWN, NdefRecord.RTD_TEXT, new byte[0], payload);
+    }
+
+    private void doWriteNdef(Tag tag, String content, boolean asUrl) {
+        showBusyOnReadTab("Запис на NDEF", 1);
+        new Thread(() -> {
+            String result;
+            try {
+                NdefRecord record = asUrl ? NdefRecord.createUri(content) : createTextRecord(content, "bg");
+                NdefMessage message = new NdefMessage(new NdefRecord[]{record});
+
+                Ndef ndef = Ndef.get(tag);
+                if (ndef != null) {
+                    ndef.connect();
+                    if (!ndef.isWritable()) {
+                        ndef.close();
+                        result = "Тагът е само за четене.";
+                    } else if (ndef.getMaxSize() < message.toByteArray().length) {
+                        ndef.close();
+                        result = "Съобщението е твърде голямо за паметта на тага.";
+                    } else {
+                        ndef.writeNdefMessage(message);
+                        ndef.close();
+                        result = "Записано успешно.";
+                    }
+                } else {
+                    NdefFormatable formatable = NdefFormatable.get(tag);
+                    if (formatable != null) {
+                        formatable.connect();
+                        formatable.format(message);
+                        formatable.close();
+                        result = "Тагът е форматиран и съдържанието е записано.";
+                    } else {
+                        result = "Тагът не поддържа NDEF.";
+                    }
+                }
+            } catch (IOException | FormatException e) {
+                result = "Грешка: " + e.getMessage();
+            }
+            final String msg = result;
+            runOnUiThread(() -> {
+                busy = false;
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                refreshReadPanelIfActive();
+            });
+        }).start();
+    }
+
+    private void renderOtherPanel() {
+        TextView title = new TextView(this);
+        title.setText("Допълнителни инструменти");
+        tabContent.addView(title);
+        addSpacing(tabContent);
+
+        addToolButton(tabContent, "Четене на паметта (отваря таб ЧЕТЕНЕ)", v -> {
+            activeTab = Tab.READ;
+            buildTabBar();
+            renderActiveTab();
+        });
+
+        addToolButton(tabContent, "Копиране на етикет (клониране)...", v -> armClone());
+
+        addToolButton(tabContent, "Изтриване на NDEF съдържание...", v ->
+            new AlertDialog.Builder(this)
+                .setTitle("Изтриване на NDEF съдържание")
+                .setMessage("Ще изпразниш NDEF съобщението на следващия допрян таг. "
+                    + "MIFARE ключовете на сектора не се засягат. Продължаваш ли?")
+                .setNegativeButton("Отказ", null)
+                .setPositiveButton("Да", (d, w) -> arm(new PendingAction() {
+                    public String armMessage() { return "Допри тага, за да изтриеш NDEF съдържанието"; }
+                    public void execute(Tag tag) { doEraseOrFormat(tag, false); }
+                }))
+                .show());
+
+        addToolButton(tabContent, "Форматиране на паметта...", v ->
+            new AlertDialog.Builder(this)
+                .setTitle("Форматиране на паметта")
+                .setMessage("Ще форматираш следващия допрян таг за NDEF употреба, изтривайки "
+                    + "текущото му съдържание. Продължаваш ли?")
+                .setNegativeButton("Отказ", null)
+                .setPositiveButton("Да", (d, w) -> arm(new PendingAction() {
+                    public String armMessage() { return "Допри тага, за да го форматираш"; }
+                    public void execute(Tag tag) { doEraseOrFormat(tag, true); }
+                }))
+                .show());
+
+        addToolButton(tabContent, "Заключване на етикет (read-only)...", v ->
+            new AlertDialog.Builder(this)
+                .setTitle("⚠ НЕОБРАТИМО заключване")
+                .setMessage("Това ще направи следващия допрян таг ПЕРМАНЕНТНО само за четене. "
+                    + "Това действие НЕ МОЖЕ да бъде отменено от никое приложение или инструмент, "
+                    + "никога. Използвай само ако си напълно сигурен.")
+                .setNegativeButton("Отказ", null)
+                .setPositiveButton("Разбирам, заключи", (d, w) ->
+                    new AlertDialog.Builder(this)
+                        .setTitle("Последно потвърждение")
+                        .setMessage("Наистина ли искаш перманентно да заключиш следващия допрян таг?")
+                        .setNegativeButton("Отказ", null)
+                        .setPositiveButton("Да, заключи завинаги", (d2, w2) -> arm(new PendingAction() {
+                            public String armMessage() { return "Допри тага, за да го заключиш ЗАВИНАГИ"; }
+                            public void execute(Tag tag) { doMakeReadOnly(tag); }
+                        }))
+                        .show())
+                .show());
+
+        addSpacing(tabContent);
+        TextView rawTitle = new TextView(this);
+        rawTitle.setText("Разширени NFC команди (сурови байтове):");
+        tabContent.addView(rawTitle);
+
+        EditText rawInput = new EditText(this);
+        rawInput.setHint("напр. 30 00");
+        tabContent.addView(rawInput);
+
+        addToolButton(tabContent, "Изпрати при следващ допир", v -> {
+            String hex = rawInput.getText().toString().trim().replace(" ", "").toUpperCase();
+            if (!hex.matches("([0-9A-F]{2})+")) {
+                Toast.makeText(this, "Невалидни hex байтове", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            byte[] cmd = KeyDictionary.hexToBytes(hex);
+            new AlertDialog.Builder(this)
+                .setTitle("Внимание")
+                .setMessage("Изпращането на непознати команди може да промени или повреди тага. "
+                    + "Използвай само ако знаеш какво правиш. Продължаваш ли?")
+                .setNegativeButton("Отказ", null)
+                .setPositiveButton("Да", (d, w) -> arm(new PendingAction() {
+                    public String armMessage() { return "Допри тага, за да изпратиш командата"; }
+                    public void execute(Tag tag) { doSendRaw(tag, cmd); }
+                }))
+                .show();
+        });
+    }
+
+    private void doEraseOrFormat(Tag tag, boolean fullFormat) {
+        showBusyOnReadTab(fullFormat ? "Форматиране" : "Изтриване", 1);
+        new Thread(() -> {
+            String result;
+            try {
+                NdefRecord empty = new NdefRecord(NdefRecord.TNF_EMPTY, new byte[0], new byte[0], new byte[0]);
+                NdefMessage emptyMsg = new NdefMessage(new NdefRecord[]{empty});
+
+                if (fullFormat) {
+                    NdefFormatable formatable = NdefFormatable.get(tag);
+                    if (formatable != null) {
+                        formatable.connect();
+                        formatable.format(emptyMsg);
+                        formatable.close();
+                        result = "Форматирането е успешно.";
+                    } else {
+                        Ndef ndef = Ndef.get(tag);
+                        if (ndef != null) {
+                            ndef.connect();
+                            ndef.writeNdefMessage(emptyMsg);
+                            ndef.close();
+                            result = "Тагът вече е NDEF — съдържанието е изчистено.";
+                        } else {
+                            result = "Тагът не поддържа форматиране.";
+                        }
+                    }
+                } else {
+                    Ndef ndef = Ndef.get(tag);
+                    if (ndef != null) {
+                        ndef.connect();
+                        ndef.writeNdefMessage(emptyMsg);
+                        ndef.close();
+                        result = "NDEF съдържанието е изтрито.";
+                    } else {
+                        result = "Тагът не е NDEF форматиран — няма какво да се изтрие.";
+                    }
+                }
+            } catch (IOException | FormatException e) {
+                result = "Грешка: " + e.getMessage();
+            }
+            final String msg = result;
+            runOnUiThread(() -> {
+                busy = false;
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                refreshReadPanelIfActive();
+            });
+        }).start();
+    }
+
+    private void doMakeReadOnly(Tag tag) {
+        showBusyOnReadTab("Заключване", 1);
+        new Thread(() -> {
+            String result;
+            try {
+                Ndef ndef = Ndef.get(tag);
+                if (ndef == null) {
+                    result = "Тагът не е NDEF форматиран — не може да се заключи по този начин.";
+                } else {
+                    ndef.connect();
+                    boolean ok = ndef.makeReadOnly();
+                    ndef.close();
+                    result = ok ? "Тагът е заключен ЗАВИНАГИ (read-only)." : "Заключването не бе успешно.";
+                }
+            } catch (IOException e) {
+                result = "Грешка: " + e.getMessage();
+            }
+            final String msg = result;
+            runOnUiThread(() -> {
+                busy = false;
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                refreshReadPanelIfActive();
+            });
+        }).start();
+    }
+
+    private void doSendRaw(Tag tag, byte[] cmd) {
+        showBusyOnReadTab("Изпращане на команда", 1);
+        new Thread(() -> {
+            String result;
+            try {
+                NfcA nfcA = NfcA.get(tag);
+                if (nfcA == null) {
+                    result = "Тагът не поддържа NfcA.";
+                } else {
+                    nfcA.connect();
+                    byte[] response = nfcA.transceive(cmd);
+                    nfcA.close();
+                    result = "Отговор: " + KeyDictionary.bytesToHex(response);
+                }
+            } catch (IOException e) {
+                result = "Грешка: " + e.getMessage();
+            }
+            final String msg = result;
+            runOnUiThread(() -> {
+                busy = false;
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                refreshReadPanelIfActive();
+            });
+        }).start();
+    }
+
+    private void renderTasksPanel() {
+        TextView title = new TextView(this);
+        title.setText("Бързи задачи — избери действие, после допри картата.\n"
+            + "(опростена версия: без постоянна автоматизация на фон за конкретен таг)");
+        tabContent.addView(title);
+        addSpacing(tabContent);
+
+        addToolButton(tabContent, "Прочети карта", v ->
+            arm(new PendingAction() {
+                public String armMessage() { return "Допри картата за четене"; }
+                public void execute(Tag tag) { startScan(tag); }
+            }));
+
+        addToolButton(tabContent, "Клонирай от последен dump...", v -> armClone());
+
+        addToolButton(tabContent, "Форматирай памет...", v ->
+            new AlertDialog.Builder(this)
+                .setTitle("Форматиране на паметта")
+                .setMessage("Ще форматираш следващия допрян таг. Продължаваш ли?")
+                .setNegativeButton("Отказ", null)
+                .setPositiveButton("Да", (d, w) -> arm(new PendingAction() {
+                    public String armMessage() { return "Допри тага, за да го форматираш"; }
+                    public void execute(Tag tag) { doEraseOrFormat(tag, true); }
+                }))
+                .show());
     }
 }
