@@ -51,6 +51,7 @@ public class MainActivity extends Activity {
 
     private static final int REQUEST_EXPORT_DUMP = 1001;
     private static final int REQUEST_IMPORT_DUMP = 1002;
+    private static final int SCAN_TIMEOUT_MS = 150;
 
     private enum Tab { READ, WRITE, OTHER, TASKS }
 
@@ -517,7 +518,7 @@ public class MainActivity extends Activity {
         for (byte[] key : KeyDictionary.allKeysInOrder()) {
             if (operationCancelled) return null;
             attempts++;
-            if (attempts % 20 == 0) {
+            if (attempts % 50 == 0) {
                 final int a = attempts;
                 runOnUiThread(() -> {
                     busyDetail = a;
