@@ -75,6 +75,7 @@ public class MainActivity extends Activity {
     private int busyDone = 0;
     private int busyTotal = 0;
     private int busyDetail = 0;
+    private TextView busyStatusView;
 
     private interface PendingAction {
         String armMessage();
@@ -451,6 +452,7 @@ public class MainActivity extends Activity {
                     info.unlocked = true;
                     info.key = attempt.key;
                     info.keyType = attempt.keyType;
+                    KeyDictionary.addManualKey(attempt.key);
                     try {
                         info.blocks = readSectorBlocks(mifare, sector);
                     } catch (IOException e) {
@@ -515,9 +517,16 @@ public class MainActivity extends Activity {
         for (byte[] key : KeyDictionary.allKeysInOrder()) {
             if (operationCancelled) return null;
             attempts++;
-            if (attempts % 40 == 0) {
+            if (attempts % 20 == 0) {
                 final int a = attempts;
-                runOnUiThread(() -> { busyDetail = a; refreshReadPanelIfActive(); });
+                runOnUiThread(() -> {
+                    busyDetail = a;
+                    if (busyStatusView != null) {
+                        busyStatusView.setText(busyLabel + "... " + busyDone + "/" + busyTotal
+                            + " (опит " + a + ")"
+                            + "\nДръж картата неподвижно на гърба на телефона.");
+                    }
+                });
             }
             try {
                 if (mifare.authenticateSectorWithKeyA(sector, key)) {
@@ -716,6 +725,7 @@ public class MainActivity extends Activity {
             status.setText(busyLabel + "... " + busyDone + "/" + busyTotal + detail
                 + "\nДръж картата неподвижно на гърба на телефона.");
             tabContent.addView(status);
+            busyStatusView = status;
             addToolButton(tabContent, "Спри", v -> operationCancelled = true);
         } else if (otherCardDumpText != null) {
             addToolButton(tabContent, "Копирай UID", v -> copyUidToClipboard());
